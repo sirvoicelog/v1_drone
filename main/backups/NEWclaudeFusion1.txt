@@ -1,0 +1,769 @@
+// ESP32-S3 / ESP-IDF v6
+//
+// Sensors:
+//   MCP9808   temperature      I2C 0x18   
+//   MCP3421   18-bit ADC       I2C 0x68    >  one shared I2C bus (I2C_NUM_0, SDA=1 SCL=2)
+//   VL53L5CX  8x8 ToF          I2C 0x29   
+//   MTF-02P   flow + range     UART2 (RX=42, TX=41), MSP v2
+//   JY901S    IMU / gyro       UART1 (RX=18, TX=17), 9600 baud -> CORE 1, high priority
+//
+// Core layout:
+//   Core 1: gyro_task only (keeps it away from WiFi/system tasks and every other sensor)
+//   Core 0: app_main + all other sensor tasks
+//
+// The IMU is on its own UART, and its driver/ISR is installed from the gyro task,
+// so its interrupt is bound to core 1 and never competes with the I2C/ToF work.
+// The gyro task publishes its latest sample into a spinlock-protected snapshot
+// (imu_get()) that tasks on any core can read without ever blocking the gyro.
+
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "esp_err.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "driver/uart.h"
+#include "esp_timer.h"
+
+#include "vl53l5cx_api.h"
+
+// ============================================================================
+// Pins / bus / core config
+// ============================================================================
+#define I2C_SDA_PIN         GPIO_NUM_1
+#define I2C_SCL_PIN         GPIO_NUM_2
+#define I2C_MASTER_NUM      I2C_NUM_0
+#define I2C_FREQ_HZ         400000      // all three devices are fine at 400 kHz
+#define I2C_TIMEOUT_MS      1000
+
+#define TOF_LPN_PIN         GPIO_NUM_40
+
+#define FLOW_UART           UART_NUM_2
+#define FLOW_RX_PIN         42          // ESP32 RX <- module TX
+#define FLOW_TX_PIN         41          // ESP32 TX -> module RX
+#define FLOW_BAUD           115200
+
+#define IMU_UART            UART_NUM_1
+#define IMU_TX_PIN          GPIO_NUM_17
+#define IMU_RX_PIN          GPIO_NUM_18
+#define IMU_BAUD_RATE       9600
+#define IMU_READ_TIMEOUT_MS 5           // always blocks (min 1 tick) so IDLE1 can run
+
+#define CORE_GYRO           1
+#define CORE_SENSORS        0
+
+#define PRIO_GYRO           (configMAX_PRIORITIES - 3)
+#define PRIO_FLOW           6
+#define PRIO_ADC            5
+#define PRIO_TOF            4
+#define PRIO_TEMP           3
+
+
+static i2c_master_bus_handle_t g_i2c_bus = nullptr;
+
+// Adds a device to the shared bus. The IDF I2C master driver locks the bus per
+// transaction, so several tasks can safely use different device handles.
+static esp_err_t i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *out)
+{
+    i2c_device_config_t d = {};
+    d.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    d.device_address  = addr;
+    d.scl_speed_hz    = I2C_FREQ_HZ;
+    return i2c_master_bus_add_device(g_i2c_bus, &d, out);
+}
+
+static esp_err_t i2c_bus_init()
+{
+    i2c_master_bus_config_t c = {};
+    c.i2c_port          = I2C_MASTER_NUM;
+    c.sda_io_num        = I2C_SDA_PIN;
+    c.scl_io_num        = I2C_SCL_PIN;
+    c.clk_source        = I2C_CLK_SRC_DEFAULT;
+    c.glitch_ignore_cnt = 7;
+    c.flags.enable_internal_pullup = true;   // fallback only: use external 2.2k-4.7k pull-ups at 400 kHz
+    return i2c_new_master_bus(&c, &g_i2c_bus);
+}
+
+// ============================================================================
+// MCP9808 temperature sensor
+// ============================================================================
+#define MCP9808_ADDR        0x18
+#define MCP9808_REG_TEMP    0x05
+
+class MCP9808 {
+public:
+    ~MCP9808() { end(); }
+
+    esp_err_t begin()
+    {
+        end();
+        return i2c_add_device(MCP9808_ADDR, &dev_);
+    }
+
+    void end()
+    {
+        if (dev_) {
+            i2c_master_bus_rm_device(dev_);
+            dev_ = nullptr;
+        }
+    }
+
+    esp_err_t read_temperature(float &temperature)
+    {
+        if (!dev_) return ESP_ERR_INVALID_STATE;
+
+        uint8_t reg = MCP9808_REG_TEMP;
+        uint8_t rx[2] = {};
+        esp_err_t ret = i2c_master_transmit_receive(dev_, &reg, 1, rx, 2, I2C_TIMEOUT_MS);
+        if (ret != ESP_OK) return ret;
+
+        const bool negative = (rx[0] & 0x10) != 0;
+        const int  raw      = ((rx[0] & 0x0F) << 8) | rx[1];
+
+        temperature = static_cast<float>(raw) * 0.0625f;
+        if (negative) temperature = 256.0f - temperature;
+        return ESP_OK;
+    }
+
+private:
+    i2c_master_dev_handle_t dev_ = nullptr;
+};
+
+// ============================================================================
+// MCP3421 18-bit ADC
+// ============================================================================
+#define MCP3421_ADDR        0x68
+#define MCP3421_BIT_RDY     0x80
+#define MCP3421_BIT_CONT    0x10
+#define MCP3421_CFG_MASK    0x1F
+
+enum class Resolution : uint8_t { BITS_12 = 0, BITS_14 = 1, BITS_16 = 2, BITS_18 = 3 };
+enum class Gain       : uint8_t { X1 = 0, X2 = 1, X4 = 2, X8 = 3 };
+
+class MCP3421 {
+public:
+    ~MCP3421() { end(); }
+
+    esp_err_t begin(Resolution res, Gain gain)
+    {
+        end();
+
+        res_        = res;
+        bits_       = 12 + 2 * static_cast<int>(res);
+        data_bytes_ = (res == Resolution::BITS_18) ? 3 : 2;
+        lsb_volts_  = 4.096f / static_cast<float>(1u << bits_) /
+                      static_cast<float>(1u << static_cast<int>(gain));
+        cfg_byte_   = MCP3421_BIT_CONT |
+                      (static_cast<uint8_t>(res) << 2) |
+                      static_cast<uint8_t>(gain);
+
+        esp_err_t ret = i2c_master_probe(g_i2c_bus, MCP3421_ADDR, 100);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "No ACK at 0x%02X (check wiring, power, pull-ups, address variant)",
+                     MCP3421_ADDR);
+            return ret;
+        }
+
+        ret = i2c_add_device(MCP3421_ADDR, &dev_);
+        if (ret != ESP_OK) {
+            dev_ = nullptr;
+            return ret;
+        }
+
+        ret = write_config();
+        if (ret != ESP_OK) end();
+        return ret;
+    }
+
+    void end()
+    {
+        if (dev_) {
+            i2c_master_bus_rm_device(dev_);
+            dev_ = nullptr;
+        }
+    }
+
+    // ESP_OK                fresh sample
+    // ESP_ERR_NOT_FINISHED  not ready yet (not an error)
+    // ESP_ERR_INVALID_STATE chip had lost its settings, reconfigured
+    // other                 I2C failure
+    esp_err_t read(float &volts, int32_t &raw)
+    {
+        if (!dev_) return ESP_ERR_INVALID_STATE;
+
+        uint8_t buf[4] = {};
+        const size_t len = data_bytes_ + 1;
+
+        esp_err_t ret = i2c_master_receive(dev_, buf, len, I2C_TIMEOUT_MS);
+        if (ret != ESP_OK) return ret;
+
+        const uint8_t cfg = buf[data_bytes_];
+
+        if ((cfg & MCP3421_CFG_MASK) != (cfg_byte_ & MCP3421_CFG_MASK)) {
+            ESP_LOGW(TAG, "Config mismatch (read 0x%02X, expected 0x%02X), rewriting",
+                     cfg, cfg_byte_);
+            write_config();
+            return ESP_ERR_INVALID_STATE;
+        }
+
+        if (cfg & MCP3421_BIT_RDY) return ESP_ERR_NOT_FINISHED;
+
+        uint32_t u = 0;
+        for (int i = 0; i < data_bytes_; i++) u = (u << 8) | buf[i];
+        u &= (1u << bits_) - 1u;
+
+        int32_t val = static_cast<int32_t>(u);
+        if (u & (1u << (bits_ - 1))) val -= (1 << bits_);
+
+        raw   = val;
+        volts = static_cast<float>(val) * lsb_volts_;
+        return ESP_OK;
+    }
+
+    uint32_t conversion_time_ms() const
+    {
+        switch (res_) {
+            case Resolution::BITS_12: return 5;
+            case Resolution::BITS_14: return 17;
+            case Resolution::BITS_16: return 67;
+            default:                  return 267;
+        }
+    }
+
+private:
+    esp_err_t write_config() { return i2c_master_transmit(dev_, &cfg_byte_, 1, I2C_TIMEOUT_MS); }
+
+    static constexpr const char *TAG = "MCP3421";
+
+    i2c_master_dev_handle_t dev_ = nullptr;
+    Resolution res_        = Resolution::BITS_18;
+    int        bits_       = 18;
+    int        data_bytes_ = 3;
+    float      lsb_volts_  = 0.000015625f;
+    uint8_t    cfg_byte_   = 0x1C;
+};
+
+// ============================================================================
+// MTF-02P optical flow + rangefinder (MSP v2 over UART)
+// Frame: '$' 'X' '<' | flag | func(u16 LE) | size(u16 LE) | payload | crc8
+// CRC8 DVB-S2 (poly 0xD5, init 0) over flag..payload.
+// ============================================================================
+namespace msp {
+
+constexpr uint16_t FN_RANGEFINDER = 0x1F01;  // u8 quality, i32 distance_mm
+constexpr uint16_t FN_OPTIC_FLOW  = 0x1F02;  // u8 quality, i32 motionX, i32 motionY
+constexpr size_t   MAX_PAYLOAD    = 32;
+
+static inline uint8_t crc8_dvb_s2(uint8_t crc, uint8_t b)
+{
+    crc ^= b;
+    for (int i = 0; i < 8; i++) {
+        crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5) : (uint8_t)(crc << 1);
+    }
+    return crc;
+}
+
+template <typename T>
+static inline T read_le(const uint8_t *p)
+{
+    T v;
+    memcpy(&v, p, sizeof(T));  // ESP32-S3 is little-endian
+    return v;
+}
+
+struct Frame {
+    uint16_t func;
+    uint16_t size;
+    uint8_t  payload[MAX_PAYLOAD];
+};
+
+class Parser {
+public:
+    bool feed(uint8_t b, Frame &out)
+    {
+        switch (state_) {
+        case State::Dollar:
+            if (b == '$') state_ = State::X;
+            break;
+        case State::X:
+            state_ = (b == 'X') ? State::Dir : resync(b);
+            break;
+        case State::Dir:
+            if (b == '<' || b == '>') { crc_ = 0; state_ = State::Flag; }
+            else state_ = resync(b);
+            break;
+        case State::Flag:
+            crc_ = crc8_dvb_s2(crc_, b);
+            state_ = State::FnLo;
+            break;
+        case State::FnLo:
+            crc_ = crc8_dvb_s2(crc_, b);
+            func_ = b;
+            state_ = State::FnHi;
+            break;
+        case State::FnHi:
+            crc_ = crc8_dvb_s2(crc_, b);
+            func_ |= (uint16_t)b << 8;
+            state_ = State::SizeLo;
+            break;
+        case State::SizeLo:
+            crc_ = crc8_dvb_s2(crc_, b);
+            size_ = b;
+            state_ = State::SizeHi;
+            break;
+        case State::SizeHi:
+            crc_ = crc8_dvb_s2(crc_, b);
+            size_ |= (uint16_t)b << 8;
+            idx_ = 0;
+            if (size_ > MAX_PAYLOAD) state_ = State::Dollar;
+            else state_ = (size_ == 0) ? State::Crc : State::Payload;
+            break;
+        case State::Payload:
+            crc_ = crc8_dvb_s2(crc_, b);
+            payload_[idx_++] = b;
+            if (idx_ >= size_) state_ = State::Crc;
+            break;
+        case State::Crc:
+            state_ = State::Dollar;
+            if (b == crc_) {
+                out.func = func_;
+                out.size = size_;
+                memcpy(out.payload, payload_, size_);
+                return true;
+            }
+            bad_crc_++;
+            break;
+        }
+        return false;
+    }
+
+    uint32_t bad_crc() const { return bad_crc_; }
+
+private:
+    enum class State { Dollar, X, Dir, Flag, FnLo, FnHi, SizeLo, SizeHi, Payload, Crc };
+
+    State resync(uint8_t b) { return (b == '$') ? State::X : State::Dollar; }
+
+    State    state_ = State::Dollar;
+    uint8_t  crc_ = 0;
+    uint16_t func_ = 0, size_ = 0, idx_ = 0;
+    uint8_t  payload_[MAX_PAYLOAD] = {};
+    uint32_t bad_crc_ = 0;
+};
+
+}  // namespace msp
+
+// ============================================================================
+// IMU / gyro: JY901S over UART  ->  CORE_GYRO alone
+// Packet (11 bytes): 0x55 | type | d0..d7 | checksum (sum of first 10 bytes)
+//   0x51 acceleration (+-16 g)   0x52 angular velocity (+-2000 deg/s)   0x53 angle (+-180 deg)
+// ============================================================================
+struct ImuData {
+    float    acc[3]  = {};          // m/s^2
+    float    gyro[3] = {};          // deg/s
+    float    rpy[3]  = {};          // deg
+    uint32_t packets = 0;           // valid packets received
+    uint32_t bad_checksum = 0;      // packets dropped by checksum
+    int64_t  last_update_us = 0;    // esp_timer time of the last valid packet
+};
+
+static ImuData      g_imu;
+static portMUX_TYPE g_imu_lock = portMUX_INITIALIZER_UNLOCKED;
+
+// Safe to call from any task / core. The critical section is just a small copy.
+static void imu_get(ImuData &out)
+{
+    portENTER_CRITICAL(&g_imu_lock);
+    out = g_imu;
+    portEXIT_CRITICAL(&g_imu_lock);
+}
+
+static constexpr size_t JY_PKT_LEN = 11;
+
+// Byte-stream parser: handles packets split across reads, verifies the checksum,
+// and resyncs on garbage (a 0x55 inside a payload can't cause a false packet).
+class JY901Parser {
+public:
+    bool feed(uint8_t b, uint8_t (&out)[JY_PKT_LEN])
+    {
+        if (n_ == 0 && b != 0x55) return false;
+        buf_[n_++] = b;
+        if (n_ < JY_PKT_LEN) return false;
+
+        uint8_t sum = 0;
+        for (size_t i = 0; i < JY_PKT_LEN - 1; i++) sum += buf_[i];
+
+        if (sum == buf_[JY_PKT_LEN - 1]) {
+            memcpy(out, buf_, JY_PKT_LEN);
+            n_ = 0;
+            good_++;
+            return true;
+        }
+
+        // Bad checksum: drop the false header and restart from the next 0x55, if any.
+        bad_++;
+        size_t k = 1;
+        while (k < JY_PKT_LEN && buf_[k] != 0x55) k++;
+        n_ = JY_PKT_LEN - k;
+        if (n_ > 0) memmove(buf_, buf_ + k, n_);
+        return false;
+    }
+
+    uint32_t good() const { return good_; }
+    uint32_t bad()  const { return bad_; }
+
+private:
+    uint8_t  buf_[JY_PKT_LEN] = {};
+    size_t   n_    = 0;
+    uint32_t good_ = 0;
+    uint32_t bad_  = 0;
+};
+
+static inline float jy_axis(const uint8_t *p, float full_scale)
+{
+    const int16_t v = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+    return (float)v / 32768.0f * full_scale;
+}
+
+static void gyro_task(void *)
+{
+    static const char *TAG = "imu";
+
+    // Installed from THIS task, so the UART interrupt is allocated on core 1.
+    uart_config_t cfg = {};
+    cfg.baud_rate  = IMU_BAUD_RATE;
+    cfg.data_bits  = UART_DATA_8_BITS;
+    cfg.parity     = UART_PARITY_DISABLE;
+    cfg.stop_bits  = UART_STOP_BITS_1;
+    cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
+    cfg.source_clk = UART_SCLK_DEFAULT;
+
+    ESP_ERROR_CHECK(uart_param_config(IMU_UART, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(IMU_UART, IMU_TX_PIN, IMU_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(IMU_UART, 1024, 0, 0, nullptr, 0));
+    ESP_LOGI(TAG, "JY901S on UART%d (RX=GPIO%d TX=GPIO%d), running on core %d",
+             (int)IMU_UART, (int)IMU_RX_PIN, (int)IMU_TX_PIN, xPortGetCoreID());
+
+    TickType_t timeout = pdMS_TO_TICKS(IMU_READ_TIMEOUT_MS);
+    if (timeout == 0) timeout = 1;
+
+    JY901Parser parser;
+    ImuData     cur;                    // working copy owned by this task
+    uint8_t     pkt[JY_PKT_LEN];
+    uint8_t     rx[64];
+
+    // No logging in this loop: the console lock is shared with core 0 tasks.
+    while (true) {
+        const int n = uart_read_bytes(IMU_UART, rx, sizeof(rx), timeout);
+        if (n <= 0) continue;
+
+        bool updated = false;
+        for (int i = 0; i < n; i++) {
+            if (!parser.feed(rx[i], pkt)) continue;
+
+            const uint8_t *d = &pkt[2];
+            switch (pkt[1]) {
+            case 0x51:  // acceleration -> m/s^2
+                for (int a = 0; a < 3; a++) cur.acc[a]  = jy_axis(d + 2 * a, 16.0f) * 9.80665f;
+                break;
+            case 0x52:  // angular velocity -> deg/s
+                for (int a = 0; a < 3; a++) cur.gyro[a] = jy_axis(d + 2 * a, 2000.0f);
+                break;
+            case 0x53:  // roll / pitch / yaw -> deg
+                for (int a = 0; a < 3; a++) cur.rpy[a]  = jy_axis(d + 2 * a, 180.0f);
+                break;
+            default:
+                continue;   // time / mag / quaternion etc. - not used
+            }
+            updated = true;
+        }
+
+        if (updated) {
+            cur.packets        = parser.good();
+            cur.bad_checksum   = parser.bad();
+            cur.last_update_us = esp_timer_get_time();
+
+            portENTER_CRITICAL(&g_imu_lock);
+            g_imu = cur;
+            portEXIT_CRITICAL(&g_imu_lock);
+        }
+    }
+}
+
+// Prints the latest IMU snapshot from core 0 (keeps console I/O off the gyro core).
+static void imu_monitor_task(void *)
+{
+    static const char *TAG = "imu";
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+
+        ImuData d;
+        imu_get(d);
+
+        if (d.packets == 0) {
+            ESP_LOGW(TAG, "No IMU data yet (check wiring / baud rate)");
+            continue;
+        }
+
+        const int64_t age_ms = (esp_timer_get_time() - d.last_update_us) / 1000;
+        if (age_ms > 500) {
+            ESP_LOGW(TAG, "IMU data is stale (%lld ms old)", (long long)age_ms);
+        }
+
+        ESP_LOGI(TAG, "ACC[%.2f %.2f %.2f] m/s2 | GYRO[%.1f %.1f %.1f] dps | RPY[%.2f %.2f %.2f] deg | pkts=%" PRIu32 " bad=%" PRIu32,
+                 d.acc[0], d.acc[1], d.acc[2],
+                 d.gyro[0], d.gyro[1], d.gyro[2],
+                 d.rpy[0], d.rpy[1], d.rpy[2],
+                 d.packets, d.bad_checksum);
+    }
+}
+
+// ============================================================================
+// Sensor tasks (all pinned to CORE_SENSORS)
+// ============================================================================
+static void temp_task(void *)
+{
+    static const char *TAG = "MCP9808";
+    static MCP9808 sensor;
+
+    while (sensor.begin() != ESP_OK) {
+        ESP_LOGE(TAG, "Init failed, retrying in 1 s...");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI(TAG, "ready");
+
+    while (true) {
+        float c = 0.0f;
+        if (sensor.read_temperature(c) == ESP_OK) {
+            ESP_LOGI(TAG, "Ambient: %.2f C (%.2f F)", c, c * 9.0f / 5.0f + 32.0f);
+        } else {
+            ESP_LOGE(TAG, "Read failed");
+        }
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
+static void adc_task(void *)
+{
+    static const char *TAG = "MCP3421";
+    static MCP3421 adc;
+
+    while (adc.begin(Resolution::BITS_18, Gain::X1) != ESP_OK) {
+        ESP_LOGE(TAG, "Init failed, retrying in 1 s...");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI(TAG, "running: continuous, 18-bit, gain x1");
+
+    int consecutive_failures = 0;
+
+    while (true) {
+        float   volts = 0.0f;
+        int32_t raw   = 0;
+
+        esp_err_t err = adc.read(volts, raw);
+
+        if (err == ESP_OK) {
+            consecutive_failures = 0;
+            ESP_LOGI(TAG, "Raw: %" PRId32 " | %.6f V (%.3f mV)", raw, volts, volts * 1000.0f);
+        } else if (err == ESP_ERR_NOT_FINISHED) {
+            ESP_LOGD(TAG, "Conversion not ready yet");
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "Settings were lost and have been re-applied");
+        } else {
+            consecutive_failures++;
+            ESP_LOGW(TAG, "I2C read failed: %s (%d in a row)",
+                     esp_err_to_name(err), consecutive_failures);
+
+            if (consecutive_failures >= 5) {
+                ESP_LOGE(TAG, "Too many failures, re-initializing device");
+                adc.end();
+                vTaskDelay(pdMS_TO_TICKS(500));
+                while (adc.begin(Resolution::BITS_18, Gain::X1) != ESP_OK) {
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                }
+                consecutive_failures = 0;
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(adc.conversion_time_ms() + 30));
+    }
+}
+
+static void flow_task(void *)
+{
+    static const char *TAG = "mtf02p";
+
+    uart_config_t cfg = {};
+    cfg.baud_rate  = FLOW_BAUD;
+    cfg.data_bits  = UART_DATA_8_BITS;
+    cfg.parity     = UART_PARITY_DISABLE;
+    cfg.stop_bits  = UART_STOP_BITS_1;
+    cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
+    cfg.source_clk = UART_SCLK_DEFAULT;
+
+    ESP_ERROR_CHECK(uart_driver_install(FLOW_UART, 1024, 0, 0, nullptr, 0));
+    ESP_ERROR_CHECK(uart_param_config(FLOW_UART, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(FLOW_UART, FLOW_TX_PIN, FLOW_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
+    msp::Parser parser;
+    msp::Frame  f;
+    uint8_t     rx[128];
+
+    int32_t distance_mm = 0;
+    uint8_t range_q = 0;
+
+    while (true) {
+        int n = uart_read_bytes(FLOW_UART, rx, sizeof(rx), pdMS_TO_TICKS(50));
+        for (int i = 0; i < n; i++) {
+            if (!parser.feed(rx[i], f)) continue;
+
+            if (f.func == msp::FN_RANGEFINDER && f.size == 5) {
+                range_q     = f.payload[0];
+                distance_mm = msp::read_le<int32_t>(&f.payload[1]);
+
+            } else if (f.func == msp::FN_OPTIC_FLOW && f.size == 9) {
+                const uint8_t flow_q = f.payload[0];
+                const int32_t mx     = msp::read_le<int32_t>(&f.payload[1]);
+                const int32_t my     = msp::read_le<int32_t>(&f.payload[5]);
+
+                // Assumed same scaling as Micolink: speed(cm/s) = motion * dist(m)
+                const float dist_m  = distance_mm / 1000.0f;
+                const bool  dist_ok = distance_mm > 0;
+                const float vx = dist_ok ? mx * dist_m : 0.0f;
+                const float vy = dist_ok ? my * dist_m : 0.0f;
+
+                ESP_LOGI(TAG,
+                         "dist=%" PRId32 " mm (q=%u) | flow raw=(%" PRId32 ",%" PRId32 ") q=%u | vel=(%.2f, %.2f) cm/s",
+                         distance_mm, range_q, mx, my, flow_q, vx, vy);
+            }
+        }
+    }
+}
+
+// ---- VL53L5CX 8x8 ToF ------------------------------------------------------
+#define TOF_ADDR            0x29
+
+static bool tof_start(VL53L5CX_Configuration &dev, i2c_master_dev_handle_t h)
+{
+    static const char *TAG = "ToF_Matrix";
+
+    // Power-cycle the sensor via LPN so a retry always starts from a clean state.
+    gpio_set_level(TOF_LPN_PIN, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(TOF_LPN_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    memset(&dev, 0, sizeof(dev));
+    dev.platform.address = TOF_ADDR;
+    dev.platform.handle  = h;
+
+    vl53l5cx_stop_ranging(&dev);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    uint8_t alive = 0;
+    vl53l5cx_is_alive(&dev, &alive);
+    if (!alive) {
+        ESP_LOGE(TAG, "8x8 sensor not responding");
+        return false;
+    }
+
+    // Firmware upload (~84 KB) takes a couple of seconds; the other tasks keep
+    // talking on the bus between its chunks.
+    if (vl53l5cx_init(&dev) != 0) {
+        ESP_LOGE(TAG, "8x8 init failed");
+        return false;
+    }
+
+    if (vl53l5cx_set_resolution(&dev, VL53L5CX_RESOLUTION_8X8) != 0 ||
+        vl53l5cx_set_ranging_frequency_hz(&dev, 15) != 0 ||
+        vl53l5cx_start_ranging(&dev) != 0) {
+        ESP_LOGE(TAG, "8x8 configure/start failed");
+        return false;
+    }
+    return true;
+}
+
+static void tof_task(void *)
+{
+    static const char *TAG = "ToF_Matrix";
+
+    // Big structs: static, not on the task stack.
+    static VL53L5CX_Configuration dev;
+    static VL53L5CX_ResultsData   res;
+    static char                   line[512];
+
+    gpio_config_t io = {};
+    io.pin_bit_mask = 1ULL << TOF_LPN_PIN;
+    io.mode         = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&io));
+
+    i2c_master_dev_handle_t h = nullptr;
+    ESP_ERROR_CHECK(i2c_add_device(TOF_ADDR, &h));
+
+    while (!tof_start(dev, h)) {
+        ESP_LOGE(TAG, "Init failed, retrying in 1 s...");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI(TAG, "VL53L5CX ready at 0x%02X", TOF_ADDR);
+
+    TickType_t last_print = 0;
+
+    while (true) {
+        uint8_t ready = 0;
+        vl53l5cx_check_data_ready(&dev, &ready);
+
+        if (ready) {
+            vl53l5cx_get_ranging_data(&dev, &res);
+
+            // Print at most once per second, as ONE log call so other tasks'
+            // output can't be interleaved into the middle of the matrix.
+            const TickType_t now = xTaskGetTickCount();
+            if (now - last_print >= pdMS_TO_TICKS(1000)) {
+                last_print = now;
+
+                size_t pos = 0;
+                for (int y = 0; y < 8; y++) {
+                    for (int x = 0; x < 8; x++) {
+                        const int zone = (7 - y) * 8 + x;
+                        const uint8_t st = res.target_status[zone];
+                        int w;
+                        if (st == 5 || st == 9) w = snprintf(line + pos, sizeof(line) - pos, "%4d ", (int)res.distance_mm[zone]);
+                        else                    w = snprintf(line + pos, sizeof(line) - pos, "  -- ");
+                        if (w < 0 || (size_t)w >= sizeof(line) - pos) break;
+                        pos += w;
+                    }
+                    if (pos + 2 < sizeof(line)) { line[pos++] = '\n'; line[pos] = '\0'; }
+                }
+                ESP_LOGI(TAG, "8x8 matrix (mm):\n%s", line);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// ============================================================================
+// app_main
+// ============================================================================
+extern "C" void app_main(void)
+{
+    ESP_ERROR_CHECK(i2c_bus_init());
+
+    // Core 1: IMU/gyro, alone, highest priority.
+    xTaskCreatePinnedToCore(gyro_task, "gyro", 4096, nullptr, PRIO_GYRO, nullptr, CORE_GYRO);
+
+    // Core 0: everything else.
+    xTaskCreatePinnedToCore(flow_task, "flow", 4096, nullptr, PRIO_FLOW, nullptr, CORE_SENSORS);
+    xTaskCreatePinnedToCore(adc_task,  "adc",  4096, nullptr, PRIO_ADC,  nullptr, CORE_SENSORS);
+    xTaskCreatePinnedToCore(tof_task,  "tof",  8192, nullptr, PRIO_TOF,  nullptr, CORE_SENSORS);
+    xTaskCreatePinnedToCore(temp_task, "temp", 4096, nullptr, PRIO_TEMP, nullptr, CORE_SENSORS);
+    xTaskCreatePinnedToCore(imu_monitor_task, "imu_mon", 4096, nullptr, 2, nullptr, CORE_SENSORS);
+}

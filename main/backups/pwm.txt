@@ -1,0 +1,82 @@
+#include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/ledc.h"
+
+// 20 kHz is above hearing range and keeps current ripple low in small brushed motors.
+// 10-bit gives 1024 steps (about 0.1% each), far finer than the control loop can use.
+// Check: 20 kHz x 1024 = 20.5 MHz, well under the 80 MHz LEDC clock.
+#define PWM_FREQ_HZ     20000
+#define PWM_RES         LEDC_TIMER_10_BIT
+#define PWM_MAX_DUTY    ((1u << 10) - 1u)      // 1023
+
+extern "C" void app_main() {
+    // 1. HARDWARE TIMER SETUP
+    ledc_timer_config_t t = {};
+    t.speed_mode      = LEDC_LOW_SPEED_MODE;
+    t.timer_num       = LEDC_TIMER_0;
+    t.duty_resolution = PWM_RES;               // 0 to 1023 steps
+    t.freq_hz         = PWM_FREQ_HZ;
+    t.clk_cfg         = LEDC_AUTO_CLK;
+    ESP_ERROR_CHECK(ledc_timer_config(&t));
+
+    // 2. HARDWARE CHANNEL SETUP
+    ledc_channel_config_t c = {};
+    c.speed_mode = LEDC_LOW_SPEED_MODE;
+    c.timer_sel  = LEDC_TIMER_0;
+    c.intr_type  = LEDC_INTR_DISABLE;
+    c.duty       = 0;
+    c.hpoint     = 0;
+
+    // Direct assignment for pins 4, 5, 6, 7
+    int pins[4] = {4, 5, 6, 7};
+    for (int i = 0; i < 4; i++) {
+        c.gpio_num = pins[i];
+        c.channel  = (ledc_channel_t)i;
+        ESP_ERROR_CHECK(ledc_channel_config(&c));
+    }
+
+    uint32_t start_duty = PWM_MAX_DUTY / 10;       // 10% = 102
+    uint32_t end_duty   = PWM_MAX_DUTY;           // 100% = 1023
+
+    // 3. ONE-SHOT SEQUENCE
+
+    // Start OFF
+    for (int i = 0; i < 4; i++) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i, 0);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i);
+    }
+    vTaskDelay(pdMS_TO_TICKS(2000)); // Wait 2 seconds
+
+    // Ramp from 10% to 100% over 3 seconds (3000 ms)
+    int total_time_ms = 3000;
+    int step_ms = 20;               // Update every 20 ms for a smooth transition (150 total steps)
+    int steps = total_time_ms / step_ms;
+
+    for (int s = 0; s <= steps; s++) {
+        uint32_t current_duty = start_duty + (((int64_t)(end_duty - start_duty) * s) / steps);
+        
+        for (int i = 0; i < 4; i++) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i, current_duty);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i);
+        }
+        vTaskDelay(pdMS_TO_TICKS(step_ms));
+    }
+
+    // Hold the final state (100% power) for 0.5 seconds
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    // Shut OFF permanently
+    for (int i = 0; i < 4; i++) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i, 0);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i);
+    }
+
+    // 4. SHUT DOWN SIGNALS & EXIT TASK
+    for (int i = 0; i < 4; i++) {
+        ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i, 0);
+    }
+
+    // Kill the task so it doesn't loop or crash upon exit
+    vTaskDelete(NULL);
+}

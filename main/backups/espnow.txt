@@ -1,0 +1,261 @@
+/*
+ * ESP-NOW peer-to-peer with a priority send queue (ESP-IDF v5.x / v6.x)
+ *
+ * Flash the same firmware to two boards. Application code calls
+ * node.send(...) which only enqueues (never blocks on the radio). A
+ * dedicated sender task drains the queue highest-priority-first, waits for
+ * each send callback, and retries failed unicast sends.
+ *
+ * Defaults to broadcast. For unicast pass a destination MAC to send().
+ */
+
+#include <atomic>
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "esp_err.h"
+#include "esp_event.h"
+#include "esp_idf_version.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_now.h"
+#include "esp_wifi.h"
+#include "nvs_flash.h"
+
+#include "send_queue.hpp"
+
+static_assert(sendq::kMacLen == ESP_NOW_ETH_ALEN, "MAC length mismatch");
+static_assert(sendq::kMaxData == ESP_NOW_MAX_DATA_LEN, "max payload mismatch");
+
+namespace {
+
+constexpr const char *TAG = "espnow_p2p";
+
+constexpr uint8_t kChannel = 1;             // both boards must match
+constexpr size_t kQueueCapacity = 16;
+constexpr uint8_t kDefaultRetries = 3;
+constexpr TickType_t kTxTimeout = pdMS_TO_TICKS(100);
+
+constexpr uint8_t kBroadcast[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+struct __attribute__((packed)) Payload {
+    uint32_t counter;
+    char text[32];
+};
+
+const char *prio_name(sendq::Priority p)
+{
+    switch (p) {
+    case sendq::Priority::Low:      return "LOW";
+    case sendq::Priority::Normal:   return "NORMAL";
+    case sendq::Priority::High:     return "HIGH";
+    case sendq::Priority::Critical: return "CRITICAL";
+    }
+    return "?";
+}
+
+class EspNowNode {
+public:
+    EspNowNode() : queue_(kQueueCapacity) {}
+
+    void start()
+    {
+        self_ = this;
+        tx_done_ = xSemaphoreCreateBinary();
+        configASSERT(tx_done_ != nullptr);
+
+        init_nvs();
+        init_wifi();
+        init_espnow();
+
+        // Slightly lower priority than producers so a burst of enqueues is
+        // fully sorted before the sender starts draining it.
+        xTaskCreate(&EspNowNode::sender_task, "espnow_tx", 4096, this, 4, &sender_);
+    }
+
+    // Non-blocking. Safe to call from any task (not from an ISR).
+    sendq::PushResult send(const void *data, size_t len, sendq::Priority prio,
+                           const uint8_t *dest = kBroadcast,
+                           uint8_t retries = kDefaultRetries)
+    {
+        if (data == nullptr || len == 0 || len > sendq::kMaxData) {
+            return sendq::PushResult::Full;  // invalid argument: reject
+        }
+        sendq::Message m;
+        std::memcpy(m.dest.data(), dest, sendq::kMacLen);
+        std::memcpy(m.data.data(), data, len);
+        m.len = static_cast<uint8_t>(len);
+        m.priority = prio;
+        m.retries = retries;
+
+        const sendq::PushResult r = queue_.push(m);
+        if (r == sendq::PushResult::Ok || r == sendq::PushResult::OkEvicted) {
+            if (r == sendq::PushResult::OkEvicted) {
+                ESP_LOGW(TAG, "queue full: evicted a lower-priority message");
+            }
+            xTaskNotifyGive(sender_);  // wake the sender
+        } else {
+            ESP_LOGW(TAG, "enqueue rejected (%s)",
+                     r == sendq::PushResult::Full ? "queue full" : "no memory");
+        }
+        return r;
+    }
+
+private:
+    // ---- Callbacks: run in the Wi-Fi task, keep them tiny ----
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+    static void on_send(const esp_now_send_info_t *, esp_now_send_status_t status)
+#else
+    static void on_send(const uint8_t *, esp_now_send_status_t status)
+#endif
+    {
+        self_->tx_ok_ = (status == ESP_NOW_SEND_SUCCESS);
+        xSemaphoreGive(self_->tx_done_);
+    }
+
+    static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+    {
+        if (len != static_cast<int>(sizeof(Payload))) {
+            ESP_LOGW(TAG, "unexpected length %d", len);
+            return;
+        }
+        Payload p;
+        std::memcpy(&p, data, sizeof(p));
+        p.text[sizeof(p.text) - 1] = '\0';
+        ESP_LOGI(TAG, "recv from " MACSTR " rssi=%d: #%" PRIu32 " \"%s\"",
+                 MAC2STR(info->src_addr), info->rx_ctrl->rssi, p.counter, p.text);
+    }
+
+    // ---- Sender task: the only place that talks to esp_now_send() ----
+
+    static void sender_task(void *arg)
+    {
+        auto *self = static_cast<EspNowNode *>(arg);
+        for (;;) {
+            sendq::Message m;
+            if (!self->queue_.pop(m)) {
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // sleep until enqueue
+                continue;
+            }
+            self->transmit(m);
+        }
+    }
+
+    void transmit(const sendq::Message &m)
+    {
+        if (!esp_now_is_peer_exist(m.dest.data())) {
+            esp_now_peer_info_t peer = {};
+            std::memcpy(peer.peer_addr, m.dest.data(), ESP_NOW_ETH_ALEN);
+            peer.channel = 0;  // current channel
+            peer.ifidx = WIFI_IF_STA;
+            peer.encrypt = false;
+            const esp_err_t e = esp_now_add_peer(&peer);
+            if (e != ESP_OK) {
+                ESP_LOGE(TAG, "add_peer failed: %s, dropping", esp_err_to_name(e));
+                return;
+            }
+        }
+
+        bool delivered = false;
+        for (uint8_t attempt = 0; attempt <= m.retries && !delivered; ++attempt) {
+            xSemaphoreTake(tx_done_, 0);  // clear any stale signal
+            tx_ok_ = false;
+
+            const esp_err_t err = esp_now_send(m.dest.data(), m.data.data(), m.len);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "esp_now_send: %s", esp_err_to_name(err));
+                vTaskDelay(pdMS_TO_TICKS(10));  // e.g. internal buffers full
+                continue;
+            }
+            if (xSemaphoreTake(tx_done_, kTxTimeout) == pdTRUE) {
+                delivered = tx_ok_;
+            }
+        }
+
+        ESP_LOGI(TAG, "[%s] %s, %u left in queue", prio_name(m.priority),
+                 delivered ? "sent" : "DROPPED after retries",
+                 static_cast<unsigned>(queue_.size()));
+    }
+
+    // ---- Init ----
+
+    static void init_nvs()
+    {
+        esp_err_t ret = nvs_flash_init();
+        if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            ESP_ERROR_CHECK(nvs_flash_erase());
+            ret = nvs_flash_init();
+        }
+        ESP_ERROR_CHECK(ret);
+    }
+
+    static void init_wifi()
+    {
+        ESP_ERROR_CHECK(esp_netif_init());
+        ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+        ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_start());
+        ESP_ERROR_CHECK(esp_wifi_set_channel(kChannel, WIFI_SECOND_CHAN_NONE));
+
+        uint8_t mac[6];
+        ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+        ESP_LOGI(TAG, "my STA MAC: " MACSTR, MAC2STR(mac));
+    }
+
+    static void init_espnow()
+    {
+        ESP_ERROR_CHECK(esp_now_init());
+        ESP_ERROR_CHECK(esp_now_register_send_cb(&EspNowNode::on_send));
+        ESP_ERROR_CHECK(esp_now_register_recv_cb(&EspNowNode::on_recv));
+    }
+
+    sendq::SendQueue queue_;
+    SemaphoreHandle_t tx_done_ = nullptr;
+    TaskHandle_t sender_ = nullptr;
+    std::atomic<bool> tx_ok_{false};
+    static inline EspNowNode *self_ = nullptr;
+};
+
+EspNowNode node;
+
+void send_text(const char *text, sendq::Priority prio, uint32_t counter)
+{
+    Payload p = {};
+    p.counter = counter;
+    std::snprintf(p.text, sizeof(p.text), "%s", text);
+    node.send(&p, sizeof(p), prio);
+}
+
+// Demo producer: bursts messages in "wrong" order; the queue sorts them.
+void producer_task(void *)
+{
+    uint32_t n = 0;
+    for (;;) {
+        send_text("telemetry A", sendq::Priority::Low, n++);
+        send_text("telemetry B", sendq::Priority::Low, n++);
+        send_text("status",      sendq::Priority::Normal, n++);
+        send_text("ALARM!",      sendq::Priority::Critical, n++);  // jumps the line
+        send_text("command",     sendq::Priority::High, n++);
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+}
+
+}  // namespace
+
+extern "C" void app_main(void)
+{
+    node.start();
+    xTaskCreate(producer_task, "producer", 4096, nullptr, 5, nullptr);
+}

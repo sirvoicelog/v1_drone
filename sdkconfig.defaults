@@ -1,0 +1,3 @@
+# 1 ms tick. At the default 100 Hz, pdMS_TO_TICKS(5) is 0 and timeouts under
+# 10 ms silently round to "don't wait" (or to 1 tick = 10 ms where guarded).
+CONFIG_FREERTOS_HZ=1000
