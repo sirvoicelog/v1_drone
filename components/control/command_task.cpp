@@ -1,5 +1,8 @@
 #include "control.hpp"
 
+#include <cstdarg>
+#include <cstdint>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -11,10 +14,47 @@
 #include "failsafe.hpp"
 #include "motors.hpp"
 #include "protocol.hpp"
+#include "report_core.hpp"
 #include "telem.hpp"
 
 namespace control {
 namespace {
+
+// The controller we last heard a command or heartbeat from. Events that are not an answer to
+// a request (the failsafe tripping) are reported to it. Command task only.
+cmd::Mac g_controller{};
+
+// Tell a controller something as a short Cmd::Log packet (24 characters). Fire and forget; the
+// call sites also write the same thing to the serial log. Every drone log goes out at one
+// priority so they stay in order: a later one overtaking an earlier one would look stale.
+void tell_v(const cmd::Mac &to, cmd::LogType level, const char *fmt, va_list ap)
+{
+    if (!cmd::is_unicast(to)) return;
+    const cmd::LogBody body = report::make_body_v(fmt, ap);
+    comms::send_cmd(to, cmd::Cmd::Log, static_cast<uint8_t>(level), body,
+                    sendq::Priority::High, comms::kDefaultRetries);
+}
+
+// ... to whoever just asked.
+void tell(const cmd::Mac &to, cmd::LogType level, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+void tell(const cmd::Mac &to, cmd::LogType level, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    tell_v(to, level, fmt, ap);
+    va_end(ap);
+}
+
+// ... to the last controller we heard from, else the configured one (cfg::kPeerMac).
+void announce(cmd::LogType level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void announce(cmd::LogType level, const char *fmt, ...)
+{
+    const cmd::Mac &to = cmd::is_unicast(g_controller) ? g_controller : cfg::kPeerMac;
+    va_list ap;
+    va_start(ap, fmt);
+    tell_v(to, level, fmt, ap);
+    va_end(ap);
+}
 
 void command_task(void *)
 {
@@ -40,9 +80,11 @@ void command_task(void *)
         if (link.trip(esp_timer_get_time(), motors::any_armed())) {
             ESP_LOGW(TAG, "failsafe: heartbeat lost, disarming");
             motors::disarm_all(cfg::kFailsafeRampMs);
+            announce(cmd::LogType::Warning, "failsafe: link lost");
         }
 
         if (xQueueReceive(comms::rx_queue(), &m, wait) != pdTRUE) continue;
+        g_controller = m.src;   // whoever is talking to us is who we report to
 
         switch (m.h.cmd) {
         case cmd::Cmd::Motion:
@@ -54,23 +96,38 @@ void command_task(void *)
                 if (link.alive(esp_timer_get_time())) {
                     motors::arm_all();
                     ESP_LOGI(TAG, "armed");
+                    tell(m.src, cmd::LogType::Info, "armed");
                 } else {
                     ESP_LOGW(TAG, "arm refused: no heartbeat");
+                    tell(m.src, cmd::LogType::Warning, "arm refused: no link");
                 }
                 break;
             case cmd::MotionType::Disarm:
                 motors::disarm_all();
                 ESP_LOGI(TAG, "disarm");
+                tell(m.src, cmd::LogType::Info, "disarmed");
                 break;
             case cmd::MotionType::Cut:
                 motors::cut_all();
                 ESP_LOGW(TAG, "cut");
+                tell(m.src, cmd::LogType::Warning, "CUT");
                 break;
             case cmd::MotionType::SetAltitude:
                 ESP_LOGI(TAG, "alt=%.2f", m.get<cmd::Float1>().f);
+                tell(m.src, cmd::LogType::Warning, "unsupported cmd %u/%u",
+                     static_cast<unsigned>(m.h.cmd), static_cast<unsigned>(m.h.sub));
                 break;
-            default: break;   // not implemented yet
+            default:   // not implemented yet: say so instead of silently dropping it
+                tell(m.src, cmd::LogType::Warning, "unsupported cmd %u/%u",
+                     static_cast<unsigned>(m.h.cmd), static_cast<unsigned>(m.h.sub));
+                break;
             }
+            break;
+
+        case cmd::Cmd::MotionRaw:   // no mixer/PID behind these yet
+        case cmd::Cmd::Config:
+            tell(m.src, cmd::LogType::Warning, "unsupported cmd %u/%u",
+                 static_cast<unsigned>(m.h.cmd), static_cast<unsigned>(m.h.sub));
             break;
 
         case cmd::Cmd::Heartbeat:
@@ -88,11 +145,19 @@ void command_task(void *)
 
         case cmd::Cmd::SensorReq:
             switch (static_cast<cmd::SensorAction>(m.h.sub)) {
-            case cmd::SensorAction::RequestData:   // one-shot; telem rejects ids it doesn't know
-                telem::request(static_cast<cmd::SensorType>(m.get<cmd::SensorSel>().sensor), m.src);
+            case cmd::SensorAction::RequestData: {   // one-shot; telem rejects ids it doesn't know
+                const uint8_t sensor = m.get<cmd::SensorSel>().sensor;
+                const sendq::PushResult r = telem::request(static_cast<cmd::SensorType>(sensor), m.src);
+                if (r != sendq::PushResult::Ok && r != sendq::PushResult::OkEvicted) {
+                    // no sample yet, or a sensor with no packet (uwb): answer anyway so the
+                    // controller is not left waiting
+                    tell(m.src, cmd::LogType::Warning, "no data: sensor %u", static_cast<unsigned>(sensor));
+                }
                 break;
+            }
             case cmd::SensorAction::Restart:
                 ESP_LOGW(TAG, "sensor restart not implemented");
+                tell(m.src, cmd::LogType::Warning, "restart not impl");
                 break;
             }
             break;

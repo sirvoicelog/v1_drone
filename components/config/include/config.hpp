@@ -82,9 +82,12 @@ constexpr size_t kMaxRxPeers = 8;   // distinct senders tracked for replay/stale
 constexpr bool    kIsDrone         = true;     // false on the controller board
 constexpr bool    kAcceptAnySource = true;     // DEV ONLY: when false, only kPeerMac may send to us
 
-// The other end of the link. On the drone: the controller (passive telemetry goes here, and it
-// is the only accepted sender once kAcceptAnySource is false). On the second board: the drone
-// the bench controller commands. All zeros = unset (telemetry stream and bench sender stay off).
+// The other end of the link. On the drone: the controller = the "default station". Passive
+// telemetry streams here, it is where events with nobody to answer (failsafe tripped) are
+// reported when no controller has talked to us yet, and it is the only accepted sender once
+// kAcceptAnySource is false. Answers to requests (Log replies, one-shot sensor data) go to
+// whoever asked and need no setting. On the second board: the drone the bench controller
+// commands. All zeros = unset (telemetry stream and bench sender stay off).
 constexpr std::array<uint8_t, 6> kPeerMac = {0, 0, 0, 0, 0, 0};
 
 // ---- Telemetry (drone -> controller) ----
