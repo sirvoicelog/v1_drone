@@ -12,17 +12,21 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.0.0
+    version: 6.1.1
   rjrp44/vl53l5cx:
-    dependencies: []
+    component_hash: 95a22c7095b257823324c3c044b7bf10d1c7a77933076c3ba19c61285c9a28f9
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.4'
     source:
-      path: components\rjrp44__vl53l5cx
-      type: local
-    version: 4.0.0
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 4.0.1
 direct_dependencies:
 - espressif/led_strip
 - idf
 - rjrp44/vl53l5cx
-manifest_hash: e162ad8451f97fbf6997dee7d85973357b6570bc3b5884a761462c69ada003e2
+manifest_hash: 7cd63bf803a3a794c3fc0a502bc1b0bf93b8a0ff85b5611e5180391b4f47f260
 target: esp32s3
 version: 3.0.0
