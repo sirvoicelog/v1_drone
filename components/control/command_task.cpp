@@ -17,6 +17,8 @@
 #include "report_core.hpp"
 #include "telem.hpp"
 
+#include "test.hpp"
+
 namespace control {
 namespace {
 
@@ -89,18 +91,23 @@ void command_task(void *)
         switch (m.h.cmd) {
         case cmd::Cmd::Motion:
             switch (static_cast<cmd::MotionType>(m.h.sub)) {
-            case cmd::MotionType::Arm:
+            case cmd::MotionType::Prearm:
                 // Never arm without a live link, or the failsafe would disarm it
                 // on the next tick. Judged when the command is processed, so a
-                // stale Arm that sat in the queue is refused too.
+                // stale Prearm that sat in the queue is refused too.
                 if (link.alive(esp_timer_get_time())) {
-                    motors::arm_all();
-                    ESP_LOGI(TAG, "armed");
-                    tell(m.src, cmd::LogType::Info, "armed");
+                    motors::prearm_all();
+                    ESP_LOGI(TAG, "prearmed");
+                    tell(m.src, cmd::LogType::Info, "prearmed");
                 } else {
-                    ESP_LOGW(TAG, "arm refused: no heartbeat");
-                    tell(m.src, cmd::LogType::Warning, "arm refused: no link");
+                    ESP_LOGW(TAG, "prearm refused: no heartbeat");
+                    tell(m.src, cmd::LogType::Warning, "prearm refused: no link");
                 }
+                break;
+            case cmd::MotionType::Arm:
+                motors::arm_all();
+                ESP_LOGI(TAG, "armed");
+                tell(m.src, cmd::LogType::Info, "armed");
                 break;
             case cmd::MotionType::Disarm:
                 motors::disarm_all();
@@ -161,7 +168,16 @@ void command_task(void *)
                 break;
             }
             break;
-
+        case cmd::Cmd::Test:
+            switch (static_cast<cmd::TestType>(m.h.sub)) {
+            case cmd::TestType::Test:
+                ESP_LOGI(TAG, "test packet");
+                tell(m.src, cmd::LogType::Info, "test reply");
+                uint8_t progress = 0;
+                Test::run(progress);
+                break;
+            }
+            break;
         default: break;
         }
     }

@@ -11,7 +11,6 @@
  * Second board (kIsDrone = false): comms + bench_controller (stand-in controller)
  */
 
-#include "bench_controller.hpp"
 #include "comms.hpp"
 #include "config.hpp"
 #include "control.hpp"
@@ -21,17 +20,14 @@
 
 extern "C" void app_main(void)
 {
-    if (cfg::kIsDrone) {
-        motors::init();     // first: puts the motor outputs under LEDC control (low) as early as possible
-        sensors::start();
-    }
+    motors::init();     // first: puts the motor outputs under LEDC control (low) as early as possible
+    sensors::start();
+
 
     comms::start();         // creates the rx queue
 
-    if (cfg::kIsDrone) {
-        control::start();   // reads from the rx queue
-        telem::start(cfg::kPeerMac);   // needs sensors and comms; streams to the controller
-    } else {
-        bench_controller_start();
-    }
+
+    control::start();   // reads from the rx queue
+    telem::start(cfg::kPeerMac);   // needs sensors and comms; streams to the controller
+
 }

@@ -35,13 +35,23 @@ public:
         return err;
     }
 
-    void arm()
+    void prearm()
     {
         if (ch_ == LEDC_CHANNEL_MAX || disarming_) return;   // wait for a disarm to finish
         ledc_set_duty(kMode, ch_, 0);                         // re-enable output after a cut()
         ledc_update_duty(kMode, ch_);
         target_ = 0.0f;
-        armed_  = true;
+        prearmed_  = true;
+    }
+
+    void arm()
+    {
+        if (!prearmed_ || ch_ == LEDC_CHANNEL_MAX || disarming_) return;
+        armed_     = true;
+        prearmed_  = false;
+        target_    = cfg::kArmDuty;
+        ledc_set_duty(kMode, ch_, static_cast<uint32_t>(target_ * cfg::kPwmMaxDuty));
+        ledc_update_duty(kMode, ch_);
     }
 
     void disarm(int ramp_ms = -1)
@@ -115,6 +125,7 @@ private:
 
     uint32_t duty() const { return ch_ == LEDC_CHANNEL_MAX ? 0 : ledc_get_duty(kMode, ch_); }
 
+    bool           prearmed_       = false;
     bool           armed_       = false;
     bool           disarming_   = false;
     int64_t        disarm_done_ = 0;
@@ -145,7 +156,8 @@ void init()
     }
 }
 
-void arm_all()               { for (auto &m : g_motors) m.arm(); }
+void prearm_all()               { for (auto &m : g_motors) m.prearm(); }
+void arm_all()                  { for (auto &m : g_motors) m.arm(); }
 void disarm_all(int ramp_ms) { for (auto &m : g_motors) m.disarm(ramp_ms); }
 void cut_all()               { for (auto &m : g_motors) m.cut(); }
 void update_all()            { for (auto &m : g_motors) m.update(); }

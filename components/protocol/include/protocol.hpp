@@ -30,16 +30,16 @@ constexpr size_t  kMaxBody = 160;     // largest body is TofBody (132)
 
 // 0 is deliberately invalid so a zeroed buffer can't decode as a command.
 enum class Cmd : uint8_t {
-    Motion = 1, SensorReq = 2, Log = 3, Config = 4, MotionRaw = 5, SensorData = 6, Heartbeat = 7
+    Motion = 1, SensorReq = 2, Log = 3, Config = 4, MotionRaw = 5, SensorData = 6, Heartbeat = 7, Test = 8,
 };
 
-constexpr size_t kNumCmds = 8;   // array size for per-Cmd tables (Cmd values 1..7)
-static_assert(static_cast<size_t>(Cmd::Heartbeat) < kNumCmds, "kNumCmds too small for Cmd");
-
+constexpr size_t kNumCmds = 9;   // array size for per-Cmd tables (Cmd values 1..8)
+static_assert(static_cast<size_t>(Cmd::Test) < kNumCmds, "kNumCmds too small for Cmd");
+enum class TestType : uint8_t { Test = 1 };
 enum class HeartbeatType : uint8_t { Request = 1, Send = 2 };
 enum class MotionType : uint8_t {
-    Arm = 1, Disarm = 2, Cut = 3, Launch = 4, Land = 5, Hover = 6,
-    SetAltitude = 7, SetYaw = 8, MoveTo = 9, AbsMoveTo = 10
+    Prearm = 1, Arm = 2, Disarm = 3, Cut = 4, Launch = 5, Land = 6, Hover = 7,
+    SetAltitude = 8, SetYaw = 9, MoveTo = 10, AbsMoveTo = 11
 };
 enum class SensorType   : uint8_t { Imu = 1, Flow = 2, Tof = 3, Uwb = 4, Voltage = 5, Temp = 6 };
 enum class SensorAction : uint8_t { RequestData = 1, Restart = 2 };
@@ -111,7 +111,7 @@ static_assert(kMaxPacket <= kLinkMaxPayload, "packet exceeds link payload limit"
 constexpr bool for_drone(Cmd c)
 {
     return c == Cmd::Motion || c == Cmd::MotionRaw || c == Cmd::Config ||
-           c == Cmd::SensorReq || c == Cmd::Heartbeat;
+           c == Cmd::SensorReq || c == Cmd::Heartbeat || c == Cmd::Test;
 }
 constexpr bool for_controller(Cmd c)
 {
@@ -126,7 +126,7 @@ constexpr int body_size(Cmd c, uint8_t sub)
     switch (c) {
     case Cmd::Motion:
         switch (static_cast<MotionType>(sub)) {
-        case MotionType::Arm:       case MotionType::Disarm: case MotionType::Hover:
+        case MotionType::Prearm:    case MotionType::Arm:       case MotionType::Disarm: case MotionType::Hover:
         case MotionType::Cut:       case MotionType::Launch: case MotionType::Land:
             return 0;
         case MotionType::SetAltitude:
@@ -176,6 +176,11 @@ constexpr int body_size(Cmd c, uint8_t sub)
         switch (static_cast<HeartbeatType>(sub)) {
         case HeartbeatType::Request:
         case HeartbeatType::Send: return 0;    // counter in the header is enough
+        }
+        return -1;
+    case Cmd::Test:
+        switch (static_cast<TestType>(sub)) {
+        case TestType::Test: return 0;
         }
         return -1;
     }
@@ -232,5 +237,20 @@ inline size_t build(uint8_t *buf, size_t cap, Cmd cmd, uint8_t sub, uint32_t cou
     std::memcpy(buf, &h, sizeof(h));
     return total;
 }
+
+inline size_t build_raw(uint8_t *buf, size_t cap, Cmd cmd, uint8_t sub, uint32_t counter,
+                        const void *body, size_t len)
+{
+    const int bs = body_size(cmd, sub);
+    if (bs < 0 || static_cast<size_t>(bs) != len) return 0;   // same check as the typed build
+    if (len > 0 && body == nullptr) return 0;
+    const size_t total = sizeof(Header) + len + kTagLen;
+    if (buf == nullptr || cap < total) return 0;
+    const Header h{kVersion, cmd, sub, counter};
+    std::memcpy(buf, &h, sizeof(h));
+    if (len > 0) std::memcpy(buf + sizeof(h), body, len);
+    return total;
+}
+
 
 }  // namespace cmd

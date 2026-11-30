@@ -9,6 +9,7 @@ void init();
 
 // All of these must be called from ONE task (the control task). They are not
 // thread-safe on purpose: a single owner is what makes Cut reliable.
+void prearm_all();
 void arm_all();
 void disarm_all(int ramp_ms = -1);   // ramp down, then output off
 void cut_all();                      // emergency: output low immediately

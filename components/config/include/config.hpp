@@ -66,6 +66,7 @@ constexpr ledc_timer_bit_t kPwmRes        = LEDC_TIMER_10_BIT;
 constexpr uint16_t         kPwmMaxDuty    = (1u << kPwmRes) - 1u;
 constexpr uint32_t         kLedcMaxRampMs = 1000;   // 0 -> 100% duty
 constexpr gpio_num_t       kMotorPins[4]  = {GPIO_NUM_4, GPIO_NUM_5, GPIO_NUM_6, GPIO_NUM_7};
+constexpr float            kArmDuty      = 0.1f;
 
 // ---- ESP-NOW ----
 constexpr uint8_t  kChannel         = 1;       // both boards must match
