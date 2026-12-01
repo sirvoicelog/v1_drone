@@ -26,6 +26,9 @@ namespace {
 // a request (the failsafe tripping) are reported to it. Command task only.
 cmd::Mac g_controller{};
 
+// Who started the running test macro, so its "done" / "aborted" goes to them. Command task only.
+cmd::Mac g_test_requester{};
+
 // Tell a controller something as a short Cmd::Log packet (24 characters). Fire and forget; the
 // call sites also write the same thing to the serial log. Every drone log goes out at one
 // priority so they stay in order: a later one overtaking an earlier one would look stale.
@@ -58,6 +61,16 @@ void announce(cmd::LogType level, const char *fmt, ...)
     va_end(ap);
 }
 
+// Stop a running test macro because something made it unsafe or unwanted, and say so.
+// The caller has already cut or disarmed the motors.
+void abort_test(const char *why)
+{
+    if (!Test::running()) return;
+    Test::abort();
+    ESP_LOGW("cmd", "test aborted: %s", why);
+    tell(g_test_requester, cmd::LogType::Warning, "test aborted: %s", why);
+}
+
 void command_task(void *)
 {
     static const char *TAG = "cmd";
@@ -74,6 +87,7 @@ void command_task(void *)
         if (comms::cut_requested()) {   // ahead of the queue, every iteration
             motors::cut_all();
             comms::clear_cut();
+            abort_test("cut");
         }
         motors::update_all();
 
@@ -82,7 +96,14 @@ void command_task(void *)
         if (link.trip(esp_timer_get_time(), motors::any_armed())) {
             ESP_LOGW(TAG, "failsafe: heartbeat lost, disarming");
             motors::disarm_all(cfg::kFailsafeRampMs);
+            abort_test("link");
             announce(cmd::LogType::Warning, "failsafe: link lost");
+        }
+
+        // Test macro: stepped here every tick, so the failsafe above and the Cut check keep running.
+        if (Test::step(esp_timer_get_time()) == Test::Event::Done) {
+            ESP_LOGI(TAG, "test done");
+            tell(g_test_requester, cmd::LogType::Info, "test done");
         }
 
         if (xQueueReceive(comms::rx_queue(), &m, wait) != pdTRUE) continue;
@@ -92,6 +113,10 @@ void command_task(void *)
         case cmd::Cmd::Motion:
             switch (static_cast<cmd::MotionType>(m.h.sub)) {
             case cmd::MotionType::Prearm:
+                if (Test::running()) {
+                    tell(m.src, cmd::LogType::Warning, "busy: test running");
+                    break;
+                }
                 // Never arm without a live link, or the failsafe would disarm it
                 // on the next tick. Judged when the command is processed, so a
                 // stale Prearm that sat in the queue is refused too.
@@ -105,17 +130,23 @@ void command_task(void *)
                 }
                 break;
             case cmd::MotionType::Arm:
+                if (Test::running()) {
+                    tell(m.src, cmd::LogType::Warning, "busy: test running");
+                    break;
+                }
                 motors::arm_all();
                 ESP_LOGI(TAG, "armed");
                 tell(m.src, cmd::LogType::Info, "armed");
                 break;
             case cmd::MotionType::Disarm:
                 motors::disarm_all();
+                abort_test("disarm");
                 ESP_LOGI(TAG, "disarm");
                 tell(m.src, cmd::LogType::Info, "disarmed");
                 break;
             case cmd::MotionType::Cut:
                 motors::cut_all();
+                abort_test("cut");
                 ESP_LOGW(TAG, "cut");
                 tell(m.src, cmd::LogType::Warning, "CUT");
                 break;
@@ -170,12 +201,33 @@ void command_task(void *)
             break;
         case cmd::Cmd::Test:
             switch (static_cast<cmd::TestType>(m.h.sub)) {
-            case cmd::TestType::Test:
-                ESP_LOGI(TAG, "test packet");
-                tell(m.src, cmd::LogType::Info, "test reply");
-                uint8_t progress = 0;
-                Test::run(progress);
+            case cmd::TestType::Test: {
+                // Spins the motors, so it needs the same live link Prearm does. Judged when the
+                // command is processed, so a stale one that sat in the queue is refused too.
+                const int64_t now = esp_timer_get_time();
+                if (!link.alive(now)) {
+                    ESP_LOGW(TAG, "test refused: no heartbeat");
+                    tell(m.src, cmd::LogType::Warning, "test refused: no link");
+                    break;
+                }
+                switch (Test::start(now)) {
+                case Test::Start::Started:
+                    g_test_requester = m.src;
+                    ESP_LOGI(TAG, "test started");
+                    tell(m.src, cmd::LogType::Info, "test started");
+                    break;
+                case Test::Start::Busy:
+                    tell(m.src, cmd::LogType::Warning, "test busy");
+                    break;
+                case Test::Start::ImuFailed:
+                    tell(m.src, cmd::LogType::Error, "test: IMU failed");
+                    break;
+                case Test::Start::ArmFailed:
+                    tell(m.src, cmd::LogType::Error, "test: arm failed");
+                    break;
+                }
                 break;
+            }
             }
             break;
         default: break;

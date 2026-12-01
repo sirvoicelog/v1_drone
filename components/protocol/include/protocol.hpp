@@ -24,7 +24,7 @@ inline bool is_unicast(const Mac &m)
     return false;
 }
 
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;   // bump whenever an enum value or body layout changes: boards that disagree then drop each other's packets (rx_bad_packet) instead of misreading them
 constexpr size_t  kTagLen  = 0;       // becomes 8 when the tag is added
 constexpr size_t  kMaxBody = 160;     // largest body is TofBody (132)
 
