@@ -67,8 +67,75 @@ void abort_test(const char *why)
 {
     if (!Test::running()) return;
     Test::abort();
-    ESP_LOGW("cmd", "test aborted: %s", why);
-    tell(g_test_requester, cmd::LogType::Warning, "test aborted: %s", why);
+    ESP_LOGW("cmd", "%s aborted: %s", Test::name(), why);
+    tell(g_test_requester, cmd::LogType::Warning, "%s aborted: %s", Test::name(), why);
+}
+
+// Start a test macro for `from`. Both spin the motors, so both need the live link Prearm needs,
+// judged when the command is processed so a stale one that sat in the queue is refused too.
+void start_test(Test::Kind kind, const cmd::Mac &from, bool link_alive, int64_t now)
+{
+    const char *name = kind == Test::Kind::Ramp ? "ramp" : "test";
+    if (!link_alive) {
+        ESP_LOGW("cmd", "%s refused: no heartbeat", name);
+        tell(from, cmd::LogType::Warning, "%s refused: no link", name);
+        return;
+    }
+    switch (Test::start(kind, now)) {
+    case Test::Start::Started:
+        g_test_requester = from;
+        ESP_LOGI("cmd", "%s started", name);
+        tell(from, cmd::LogType::Info, "%s started", name);
+        break;
+    case Test::Start::Busy:
+        tell(from, cmd::LogType::Warning, "%s busy", name);
+        break;
+    case Test::Start::ImuFailed:
+        tell(from, cmd::LogType::Error, "%s: IMU failed", name);
+        break;
+    case Test::Start::ArmFailed:
+        tell(from, cmd::LogType::Error, "%s: arm failed", name);
+        break;
+    case Test::Start::BatteryFailed:
+        tell(from, cmd::LogType::Error, "%s: no battery", name);
+        break;
+    case Test::Start::LowBattery:
+        tell(from, cmd::LogType::Warning, "%s: battery low", name);
+        break;
+    }
+}
+
+// What a macro reports when it ends on its own. The ramp is the interesting one: the duty at
+// which the drone first moved.
+void report_test_event(Test::Event e)
+{
+    static const char *TAG = "cmd";
+    switch (e) {
+    case Test::Event::None:
+        break;
+    case Test::Event::Done:
+        ESP_LOGI(TAG, "test done");
+        tell(g_test_requester, cmd::LogType::Info, "test done");
+        break;
+    case Test::Event::Lifted:
+        ESP_LOGI(TAG, "ramp: motion (%s) at %.1f%%, %.2f V", Test::trigger(), Test::duty() * 100.0f, Test::pack_volts());
+        tell(g_test_requester, cmd::LogType::Info, "lift at %.1f%% by %s", Test::duty() * 100.0f, Test::trigger());
+        tell(g_test_requester, cmd::LogType::Info, "%.2f V at lift", Test::pack_volts());
+        break;
+    case Test::Event::CapReached:
+        ESP_LOGW(TAG, "ramp: no motion up to %.0f%%", Test::duty() * 100.0f);
+        tell(g_test_requester, cmd::LogType::Warning, "no lift by %.0f%%", Test::duty() * 100.0f);
+        break;
+    case Test::Event::SensorFault:
+        tell(g_test_requester, cmd::LogType::Error, "ramp: IMU fault");
+        break;
+    case Test::Event::LowBattery:
+        tell(g_test_requester, cmd::LogType::Warning, "ramp: low batt %.2f V", Test::pack_volts());
+        break;
+    case Test::Event::ArmFailed:
+        tell(g_test_requester, cmd::LogType::Error, "ramp: arm failed");
+        break;
+    }
 }
 
 void command_task(void *)
@@ -101,10 +168,12 @@ void command_task(void *)
         }
 
         // Test macro: stepped here every tick, so the failsafe above and the Cut check keep running.
-        if (Test::step(esp_timer_get_time()) == Test::Event::Done) {
-            ESP_LOGI(TAG, "test done");
-            tell(g_test_requester, cmd::LogType::Info, "test done");
+        // While a macro only has the motors prearmed (0%), the failsafe above has nothing to disarm,
+        // so check the link here: never go on to arm without one.
+        if (Test::running() && !motors::any_armed() && !link.alive(esp_timer_get_time())) {
+            abort_test("link");
         }
+        report_test_event(Test::step(esp_timer_get_time()));
 
         if (xQueueReceive(comms::rx_queue(), &m, wait) != pdTRUE) continue;
         g_controller = m.src;   // whoever is talking to us is who we report to
@@ -199,37 +268,14 @@ void command_task(void *)
                 break;
             }
             break;
-        case cmd::Cmd::Test:
+        case cmd::Cmd::Test: {
+            const int64_t now = esp_timer_get_time();
             switch (static_cast<cmd::TestType>(m.h.sub)) {
-            case cmd::TestType::Test: {
-                // Spins the motors, so it needs the same live link Prearm does. Judged when the
-                // command is processed, so a stale one that sat in the queue is refused too.
-                const int64_t now = esp_timer_get_time();
-                if (!link.alive(now)) {
-                    ESP_LOGW(TAG, "test refused: no heartbeat");
-                    tell(m.src, cmd::LogType::Warning, "test refused: no link");
-                    break;
-                }
-                switch (Test::start(now)) {
-                case Test::Start::Started:
-                    g_test_requester = m.src;
-                    ESP_LOGI(TAG, "test started");
-                    tell(m.src, cmd::LogType::Info, "test started");
-                    break;
-                case Test::Start::Busy:
-                    tell(m.src, cmd::LogType::Warning, "test busy");
-                    break;
-                case Test::Start::ImuFailed:
-                    tell(m.src, cmd::LogType::Error, "test: IMU failed");
-                    break;
-                case Test::Start::ArmFailed:
-                    tell(m.src, cmd::LogType::Error, "test: arm failed");
-                    break;
-                }
-                break;
-            }
+            case cmd::TestType::Test: start_test(Test::Kind::Spin, m.src, link.alive(now), now); break;
+            case cmd::TestType::Ramp: start_test(Test::Kind::Ramp, m.src, link.alive(now), now); break;
             }
             break;
+        }
         default: break;
         }
     }

@@ -68,6 +68,23 @@ constexpr uint32_t         kLedcMaxRampMs = 1000;   // 0 -> 100% duty
 constexpr gpio_num_t       kMotorPins[4]  = {GPIO_NUM_4, GPIO_NUM_5, GPIO_NUM_6, GPIO_NUM_7};
 constexpr float            kArmDuty      = 0.1f;
 
+// ---- Ramp test ("drone d test ramp"): raise all motors until the drone moves ----
+// Starts at kArmDuty (arming already spins the motors there) and climbs linearly. It stops at the
+// first detector that holds for kRampConfirmMs, at the cap, or on any fault, then ramps down.
+// FIRST RUNS: props off, then restrained. The cap is the only thing between a dead sensor and
+// full power, so keep it low until the drone is on a stand.
+constexpr float    kRampCapDuty      = 0.80f;   // never exceeded, whatever the sensors say
+constexpr float    kRampRatePerSec   = 0.04f;   // duty per second (0.04 = 4 %/s)
+constexpr uint32_t kRampBaselineMs   = 500;     // quiet period (motors at 0%) used as the reference
+constexpr uint32_t kRampConfirmMs    = 30;      // a detector must hold this long: rejects vibration spikes
+constexpr uint32_t kRampSensorStaleMs = 200;    // IMU sample older than this -> abort; never ramp blind
+constexpr float    kRampMinPackVolts = 6.6f;    // 2S pack: refuse to start / abort below this (3.3 V per cell)
+constexpr float    kLiftTiltDeg      = 3.0f;    // roll or pitch moved this far from the baseline
+constexpr float    kLiftGyroDps      = 25.0f;   // any gyro axis moved this far from the baseline
+constexpr int32_t  kLiftFlowMm       = 10;      // flow rangefinder moved this far (either direction)
+constexpr int32_t  kLiftTofMm        = 15;      // nearest valid ToF zone moved this far (either direction)
+static_assert(kRampCapDuty > kArmDuty && kRampCapDuty <= 1.0f, "ramp cap must be above the arm duty");
+
 // ---- ESP-NOW ----
 constexpr uint8_t  kChannel         = 1;       // both boards must match
 constexpr size_t   kTxQueueCapacity = 16;
