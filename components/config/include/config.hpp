@@ -85,6 +85,50 @@ constexpr int32_t  kLiftFlowMm       = 10;      // flow rangefinder moved this f
 constexpr int32_t  kLiftTofMm        = 15;      // nearest valid ToF zone moved this far (either direction)
 static_assert(kRampCapDuty > kArmDuty && kRampCapDuty <= 1.0f, "ramp cap must be above the arm duty");
 
+// ---- Flat reference + stillness (ramp and corner tests) ----
+// Both tests start with a quiet baseline. Its average roll/pitch becomes the "flat" reference for
+// the whole run (see Test::flat()), but only if the drone really was still: a drone being held, or
+// bumped, would give a bad reference. Spread = max minus min over the baseline.
+constexpr float    kStillTiltSpreadDeg = 1.0f;   // roll / pitch
+constexpr float    kStillGyroSpreadDps = 8.0f;   // each gyro axis
+
+// ---- Corner test ("drone d test corner"): ramp ONE motor at a time ----
+// For each motor in turn: quiet baseline, ramp that motor alone until the drone tilts, ramp it
+// down, wait for the drone to settle back to the flat reference, then the next. Result: the
+// duty (and duty x pack volts) at which each corner lifts, and a multiplier per motor.
+// NOTE: for a symmetric frame, lifting one corner takes about HALF the drone's weight from that
+// single motor, twice what hovering asks of it. If your thrust margin is small, a corner may never
+// lift before the cap ("m2 no lift"). kCornerBiasDuty then gives a leave-one-out test: the other
+// three motors are held at that duty (set it to ~90% of the all-motor `ramp` lift duty).
+constexpr float    kCornerCapDuty       = kRampCapDuty;   // per-corner cap; raise it if corners need more
+constexpr float    kCornerBiasDuty      = 0.0f;           // duty of the three motors that are not being ramped
+constexpr float    kCornerTiltDeg       = kLiftTiltDeg;   // roll / pitch change that counts as "this corner lifted"
+constexpr uint32_t kCornerBaselineMs    = 300;            // quiet period before each corner after the first
+constexpr uint32_t kCornerRampDownMs    = 200;            // the lifted motor comes back down over this long
+constexpr uint32_t kCornerSettleMs      = 2000;           // minimum pause between corners
+constexpr float    kLevelTolDeg         = 1.5f;           // "back to flat": within this of the flat reference...
+constexpr uint32_t kLevelHoldMs         = 300;            // ...for this long
+constexpr uint32_t kCornerLevelTimeoutMs = 8000;          // stuck tipped longer than this after the pause -> give up
+static_assert(kCornerBiasDuty >= 0.0f && kCornerBiasDuty < kCornerCapDuty, "bias must be below the corner cap");
+
+// ---- Bias corner test ("drone d test bias_corner") ----
+// Like the corner test, but while one motor ramps the other three are held near lift, so the ramped
+// motor only has to supply the difference: a corner that cannot lift on its own often can this way.
+// The three come up slowly (a step would sag an 8 V pack), hold briefly, and the whole drone is
+// brought back to 0% and to flat between corners.
+//
+// Pick the level with kBiasByDrive: true holds the three at kBiasDriveVolts (duty x pack volts, so the
+// duty follows the pack as it sags); false holds a fixed kBiasDuty.
+// 6.1 V / 76% is where the all-motor `ramp` test first moved (6.03-6.10 V, 76-79%), i.e. AT lift: the
+// corner opposite the ramped one can tip on the bias alone. That is recorded per corner as
+// "bias tipped" and the run continues; the summary then suggests a lower bias.
+constexpr bool     kBiasByDrive    = true;
+constexpr float    kBiasDriveVolts = 6.1f;
+constexpr float    kBiasDuty       = 0.76f;
+constexpr uint32_t kBiasRampMs     = 1500;
+constexpr uint32_t kBiasHoldMs     = 300;
+static_assert(kBiasDuty < kCornerCapDuty && kBiasDuty > kArmDuty, "fixed bias must be between the arm duty and the corner cap");
+
 // ---- ESP-NOW ----
 constexpr uint8_t  kChannel         = 1;       // both boards must match
 constexpr size_t   kTxQueueCapacity = 16;

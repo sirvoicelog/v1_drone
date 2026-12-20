@@ -75,7 +75,8 @@ void abort_test(const char *why)
 // judged when the command is processed so a stale one that sat in the queue is refused too.
 void start_test(Test::Kind kind, const cmd::Mac &from, bool link_alive, int64_t now)
 {
-    const char *name = kind == Test::Kind::Ramp ? "ramp" : "test";
+    const char *name = kind == Test::Kind::Ramp ? "ramp" : kind == Test::Kind::Corner ? "corner"
+                     : kind == Test::Kind::BiasCorner ? "bias" : "test";
     if (!link_alive) {
         ESP_LOGW("cmd", "%s refused: no heartbeat", name);
         tell(from, cmd::LogType::Warning, "%s refused: no link", name);
@@ -118,20 +119,59 @@ void report_test_event(Test::Event e)
         tell(g_test_requester, cmd::LogType::Info, "test done");
         break;
     case Test::Event::Lifted:
-        ESP_LOGI(TAG, "ramp: motion (%s) at %.1f%%, %.2f V", Test::trigger(), Test::duty() * 100.0f, Test::pack_volts());
+        // The duty depends on the pack (it was 78% at 7.8 V and about 80% at 7.7 V); duty x pack volts, the
+        // effective motor voltage, barely moves, so it is the number to compare between runs.
+        ESP_LOGI(TAG, "ramp: motion (%s) at %.1f%%, %.2f V, drive %.2f V", Test::trigger(),
+                 Test::duty() * 100.0f, Test::pack_volts(), Test::drive_volts());
         tell(g_test_requester, cmd::LogType::Info, "lift at %.1f%% by %s", Test::duty() * 100.0f, Test::trigger());
-        tell(g_test_requester, cmd::LogType::Info, "%.2f V at lift", Test::pack_volts());
+        tell(g_test_requester, cmd::LogType::Info, "%.2f V -> %.2f V drive", Test::pack_volts(), Test::drive_volts());
         break;
     case Test::Event::CapReached:
-        ESP_LOGW(TAG, "ramp: no motion up to %.0f%%", Test::duty() * 100.0f);
-        tell(g_test_requester, cmd::LogType::Warning, "no lift by %.0f%%", Test::duty() * 100.0f);
+        ESP_LOGW(TAG, "ramp: no motion up to %.0f%%, pack %.2f V", Test::duty() * 100.0f, Test::pack_volts());
+        tell(g_test_requester, cmd::LogType::Warning, "no lift by %.0f%%, %.1f V", Test::duty() * 100.0f, Test::pack_volts());
         break;
     case Test::Event::SensorFault:
-        tell(g_test_requester, cmd::LogType::Error, "ramp: IMU fault");
+        tell(g_test_requester, cmd::LogType::Error, "%s: IMU fault", Test::name());
         break;
     case Test::Event::LowBattery:
-        tell(g_test_requester, cmd::LogType::Warning, "ramp: low batt %.2f V", Test::pack_volts());
+        tell(g_test_requester, cmd::LogType::Warning, "%s: low batt %.2f V", Test::name(), Test::pack_volts());
         break;
+    case Test::Event::NotStill:
+        tell(g_test_requester, cmd::LogType::Warning, "%s: not still", Test::name());
+        break;
+    case Test::Event::NotLevel:
+        ESP_LOGW(TAG, "corner: drone did not settle back to flat");
+        tell(g_test_requester, cmd::LogType::Warning, "%s: not level, %d/4", Test::name(), Test::lifted_count());
+        break;
+    case Test::Event::CornerResult:
+        // m1..m4 are motor indices 0..3 (kMotorPins order), not a claim about where they sit on the frame
+        if (Test::corner_bias_tipped()) {
+            // the three held motors alone moved the drone, before this corner's motor even started
+            ESP_LOGW(TAG, "corner m%d: bias alone tipped it at duty %.1f%%, drive %.2f V", Test::corner() + 1,
+                     Test::duty() * 100.0f, Test::drive_volts());
+            tell(g_test_requester, cmd::LogType::Warning, "m%d bias tipped %.1fV", Test::corner() + 1, Test::drive_volts());
+        } else if (Test::corner_lifted()) {
+            ESP_LOGI(TAG, "corner m%d lifted at %.1f%%, drive %.2f V", Test::corner() + 1, Test::duty() * 100.0f, Test::drive_volts());
+            tell(g_test_requester, cmd::LogType::Info, "m%d lift %.1f%% (%.2fV)", Test::corner() + 1,
+                 Test::duty() * 100.0f, Test::drive_volts());
+        } else {
+            ESP_LOGW(TAG, "corner m%d: no lift by %.0f%%", Test::corner() + 1, Test::duty() * 100.0f);
+            tell(g_test_requester, cmd::LogType::Warning, "m%d no lift by %.0f%%", Test::corner() + 1, Test::duty() * 100.0f);
+        }
+        break;
+    case Test::Event::CornerSummary: {
+        float mult[4];
+        if (Test::ratios(mult)) {
+            ESP_LOGI(TAG, "corner multipliers: %.3f %.3f %.3f %.3f", mult[0], mult[1], mult[2], mult[3]);
+            tell(g_test_requester, cmd::LogType::Info, "mult %.2f %.2f %.2f %.2f", mult[0], mult[1], mult[2], mult[3]);
+        } else {
+            tell(g_test_requester, cmd::LogType::Warning, "%s: %d/4 lifted", Test::name(), Test::lifted_count());
+        }
+        if (Test::bias_tipped_count() > 0) {   // say where to set the bias instead: a little under where it tipped
+            tell(g_test_requester, cmd::LogType::Info, "try bias <= %.1f V", Test::min_bias_tipped_drive() * 0.9f);
+        }
+        break;
+    }
     case Test::Event::ArmFailed:
         tell(g_test_requester, cmd::LogType::Error, "ramp: arm failed");
         break;
@@ -273,6 +313,8 @@ void command_task(void *)
             switch (static_cast<cmd::TestType>(m.h.sub)) {
             case cmd::TestType::Test: start_test(Test::Kind::Spin, m.src, link.alive(now), now); break;
             case cmd::TestType::Ramp: start_test(Test::Kind::Ramp, m.src, link.alive(now), now); break;
+            case cmd::TestType::Corner: start_test(Test::Kind::Corner, m.src, link.alive(now), now); break;
+            case cmd::TestType::BiasCorner: start_test(Test::Kind::BiasCorner, m.src, link.alive(now), now); break;
             }
             break;
         }

@@ -35,7 +35,7 @@ enum class Cmd : uint8_t {
 
 constexpr size_t kNumCmds = 9;   // array size for per-Cmd tables (Cmd values 1..8)
 static_assert(static_cast<size_t>(Cmd::Test) < kNumCmds, "kNumCmds too small for Cmd");
-enum class TestType : uint8_t { Test = 1, Ramp = 2 };   // Test: 1 s spin. Ramp: raise duty until motion is detected
+enum class TestType : uint8_t { Test = 1, Ramp = 2, Corner = 3, BiasCorner = 4 };   // Test: 1 s spin. Ramp: all motors up until motion. Corner: one motor at a time. BiasCorner: the same with the other three held near lift
 enum class HeartbeatType : uint8_t { Request = 1, Send = 2 };
 enum class MotionType : uint8_t {
     Prearm = 1, Arm = 2, Disarm = 3, Cut = 4, Launch = 5, Land = 6, Hover = 7,
@@ -182,6 +182,8 @@ constexpr int body_size(Cmd c, uint8_t sub)
         switch (static_cast<TestType>(sub)) {
         case TestType::Test: return 0;
         case TestType::Ramp: return 0;
+        case TestType::Corner: return 0;
+        case TestType::BiasCorner: return 0;
         }
         return -1;
     }
