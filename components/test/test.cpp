@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "config.hpp"
+#include "liftoff_core.hpp"
 #include "motors.hpp"
 #include "ramp_core.hpp"
 #include "sensors.hpp"
@@ -20,7 +21,7 @@ constexpr int64_t kStaleUs            = static_cast<int64_t>(cfg::kRampSensorSta
 
 constexpr int64_t ms_us(uint32_t ms) { return static_cast<int64_t>(ms) * 1000; }
 
-enum class Phase : uint8_t { Idle, Spin, Baseline, Ramp, CornerRamp, Settle };
+enum class Phase : uint8_t { Idle, Spin, Baseline, Ramp, CornerRamp, Settle, LiftRamp, Hover, Descend };
 
 Phase          g_phase    = Phase::Idle;
 Test::Kind     g_kind     = Test::Kind::Spin;
@@ -36,6 +37,8 @@ int64_t        g_last_imu_us = 0;         // last IMU packet the baseline took
 float          g_duty    = 0.0f;          // the duty being reported: the ramping motor's (all four, for ramp)
 float          g_volts   = 0.0f;
 ramp::Trigger  g_trigger = ramp::Trigger::None;
+float          g_trig_val = 0.0f, g_trig_lim = 0.0f;   // the latest detection: how far past its limit
+ramp::Trigger  g_c_trig[4] = {};                       // which detector ended each corner
 float          g_w[4]    = {};            // last (quantised) duty written to each motor
 
 // The flat reference of the run: roll/pitch of the still baseline.
@@ -52,6 +55,22 @@ float          g_bias_duty = 0.0f;        // bias test: where the held motors ar
 int64_t        g_settle_t0_us = 0;
 float          g_down_from[4] = {}, g_down_to[4] = {};
 bool           g_down_done = false;
+int64_t        g_wait_t0_us = 0;          // when the drone first counted as flat: the "being handled" clock starts here
+bool           g_waited_flat = false, g_waited_still = false;   // each wait is announced once per corner
+Test::Wait     g_wait_reason = Test::Wait::Flat;
+float          g_lvl_err_r = 0.0f, g_lvl_err_p = 0.0f;
+
+// Liftoff test
+float               g_strength[4] = {1.0f, 1.0f, 1.0f, 1.0f};   // cfg::gMotorStrength as it was when the run started
+Test::LiftoffReport g_lift;
+bool                g_est_pending = false;     // a proposal is waiting for Accept / Decline
+liftoff::Memory     g_trim_pending;            // what that proposal assumed: becomes g_trim_mem if it is accepted
+liftoff::Memory     g_trim_mem;                // what the last ACCEPTED proposal assumed (damps the next one)
+float               g_last_applied[4] = {};    // the strengths that proposal set; if the config differs, the user changed it and the memory is void
+bool                g_have_applied = false;
+ramp::Debounce      g_rise_db;
+int64_t             g_hover_t0_us = 0;
+float               g_hover_drive = 0.0f;      // drive volts held during the hover (the duty follows the pack)
 
 // What the 10-bit PWM can actually hold: duty rounded down to a step, as motors.cpp does.
 float quantise(float duty)
@@ -87,8 +106,20 @@ int64_t bias_total_us()
 
 ramp::Limits limits()
 {
+    // A detector that is switched off gets a limit nothing can reach.
     const float tilt = is_corner_kind() ? cfg::kCornerTiltDeg : cfg::kLiftTiltDeg;
-    return {tilt, cfg::kLiftGyroDps, cfg::kLiftFlowMm, cfg::kLiftTofMm};
+    return {cfg::kDetectTilt ? tilt : INFINITY,
+            cfg::kDetectGyro ? cfg::kLiftGyroDps : INFINITY,
+            cfg::kDetectFlow ? cfg::kLiftFlowMm : INT32_MAX,
+            cfg::kDetectTof  ? cfg::kLiftTofMm  : INT32_MAX};
+}
+
+// Remember which detector fired and by how much (for the log).
+void note_detection(ramp::Trigger trig, const ramp::Sample &s)
+{
+    g_trigger  = trig;
+    g_trig_val = ramp::excess(g_ref, s, trig);
+    g_trig_lim = ramp::limit_of(trig, limits());
 }
 
 // Everything the detector looks at. False = the IMU is missing or stale: the one sensor the
@@ -158,6 +189,7 @@ void begin_corner_ramp(int64_t now_us)
     for (int i = 0; i < motors::kCount; i++) {
         set_exact(i, (i == g_corner || bias) ? cfg::kArmDuty : cfg::kCornerBiasDuty);
     }
+    g_c_trig[g_corner] = ramp::Trigger::None;
     g_progress  = 4;
     g_phase     = Phase::CornerRamp;
     g_t0_us     = now_us;
@@ -195,12 +227,43 @@ Test::Event step_baseline(int64_t now_us)
         g_first_baseline = false;
         ESP_LOGI(TAG, "flat reference: roll %.2f pitch %.2f", g_flat_roll, g_flat_pitch);
     }
+    else if (!g_baseline.still(cfg::kStillTiltSpreadDeg, cfg::kStillGyroSpreadDps)) {
+        // Flat again, but something is still moving it (a hand righting it, a bump): never spin up
+        // under that. Look again, and say so once.
+        if (now_us - g_wait_t0_us >= ms_us(cfg::kCornerLevelTimeoutMs)) {
+            ESP_LOGW(TAG, "still being handled after %u ms, giving up", static_cast<unsigned>(cfg::kCornerLevelTimeoutMs));
+            return end_run(Test::Event::NotStill);
+        }
+        begin_baseline(now_us, cfg::kCornerBaselineMs);
+        if (!g_waited_still) {
+            g_waited_still = true;
+            g_wait_reason  = Test::Wait::Still;
+            return Test::Event::Waiting;
+        }
+        return Test::Event::None;
+    }
     // Always measure tilt against the run's flat reference, so it cannot creep from corner to corner.
     g_ref = mean;
     g_ref.roll  = g_flat_roll;
     g_ref.pitch = g_flat_pitch;
     ESP_LOGI(TAG, "baseline: %d samples, flow %s, tof %s", g_baseline.count(),
              g_ref.have_flow ? "yes" : "no", g_ref.have_tof ? "yes" : "no");
+
+    if (g_kind == Test::Kind::Liftoff) {
+        // Preflight, before anything spins. Level is ABSOLUTE here (the flat reference above only proves it
+        // was still): lifting off a slope sends it sideways. NaN fails the comparison, so it fails the check.
+        if (!(std::fabs(g_flat_roll) <= cfg::kLiftoffLevelTolDeg && std::fabs(g_flat_pitch) <= cfg::kLiftoffLevelTolDeg)) {
+            g_lift.roll = g_flat_roll;
+            g_lift.pitch = g_flat_pitch;
+            ESP_LOGW(TAG, "liftoff: not level (roll %.1f pitch %.1f, limit %.1f)", g_flat_roll, g_flat_pitch, cfg::kLiftoffLevelTolDeg);
+            return end_run(Test::Event::PreflightTilt);
+        }
+        // Without a range there is no way to see a rise, and the ramp would keep climbing past lift.
+        if (!(cfg::kDetectFlow && g_ref.have_flow) && !(cfg::kDetectTof && g_ref.have_tof)) {
+            ESP_LOGW(TAG, "liftoff: no flow or ToF range");
+            return end_run(Test::Event::NoRangeSensor);
+        }
+    }
 
     if (!motors::any_armed()) {
         motors::arm_all();   // spins at kArmDuty: where every ramp starts
@@ -213,6 +276,15 @@ Test::Event step_baseline(int64_t now_us)
 
     if (is_corner_kind()) {
         begin_corner_ramp(now_us);
+        return Test::Event::None;
+    }
+    if (g_kind == Test::Kind::Liftoff) {
+        g_progress = 4;
+        g_phase    = Phase::LiftRamp;
+        g_t0_us    = now_us;
+        g_duty     = cfg::kArmDuty;
+        g_debounce.reset();
+        g_rise_db.reset();
         return Test::Event::None;
     }
     g_progress = 4;
@@ -240,8 +312,8 @@ Test::Event step_ramp(int64_t now_us)
     // Detect first, so a lift on the very tick the cap is reached still counts as a lift.
     const ramp::Trigger trig = ramp::detect(g_ref, s, limits());
     if (g_debounce.update(trig != ramp::Trigger::None, now_us, ms_us(cfg::kRampConfirmMs))) {
-        g_trigger = trig;
-        ESP_LOGI(TAG, "motion (%s) at duty %.3f, %.2f V", ramp::name(trig), g_duty, g_volts);
+        note_detection(trig, s);
+        ESP_LOGI(TAG, "motion (%s %.1f, limit %.1f) at duty %.3f, %.2f V", ramp::name(trig), g_trig_val, g_trig_lim, g_duty, g_volts);
         return end_run(Test::Event::Lifted);
     }
 
@@ -265,6 +337,7 @@ Test::Event finish_corner(int64_t now_us, bool lifted, bool tipped)
     g_c_drive[g_corner]  = g_duty * g_volts;
     g_settle_t0_us = now_us;
     g_down_done    = false;
+    g_waited_flat  = g_waited_still = false;
     g_level.reset();
     for (int i = 0; i < motors::kCount; i++) {
         g_down_from[i] = g_w[i];
@@ -296,9 +369,10 @@ Test::Event step_corner_ramp(int64_t now_us)
 
     // Bias test: the three other motors climb to their target, then hold it. In drive mode the
     // target follows the pack voltage, so the effective motor voltage stays put as the pack sags.
+    float target = 0.0f;
     if (g_kind == Test::Kind::BiasCorner) {
-        const float target = ramp::bias_target(cfg::kBiasByDrive, cfg::kBiasDriveVolts, cfg::kBiasDuty,
-                                               g_volts, cfg::kArmDuty, cfg::kCornerCapDuty);
+        target = ramp::bias_target(cfg::kBiasByDrive, cfg::kBiasDriveVolts, cfg::kBiasDuty,
+                                   g_volts, cfg::kArmDuty, cfg::kCornerCapDuty);
         const float frac = static_cast<float>(since) / static_cast<float>(ms_us(cfg::kBiasRampMs));
         g_bias_duty = ramp::lerp(cfg::kArmDuty, target, frac);
         for (int i = 0; i < motors::kCount; i++) if (i != g_corner) write(i, g_bias_duty);
@@ -306,9 +380,13 @@ Test::Event step_corner_ramp(int64_t now_us)
 
     // The same detectors the whole way: during the bias stage a detection means the three held motors
     // alone moved the drone (the bias is too high); afterwards it means this corner lifted.
-    const ramp::Trigger trig = ramp::detect(g_ref, s, limits());
+    // While the held motors are still too low to move the drone, whatever the sensors report is
+    // vibration or sliding, not motion: look, but do not act on it (kBiasBlindFrac).
+    const bool blind = bias_stage && g_bias_duty < cfg::kBiasBlindFrac * target;
+    const ramp::Trigger trig = blind ? ramp::Trigger::None : ramp::detect(g_ref, s, limits());
     if (g_debounce.update(trig != ramp::Trigger::None, now_us, ms_us(cfg::kRampConfirmMs))) {
-        g_trigger = trig;
+        note_detection(trig, s);
+        g_c_trig[g_corner] = trig;
         if (bias_stage) {
             g_duty = g_bias_duty;
             return finish_corner(now_us, false, true);
@@ -363,8 +441,18 @@ Test::Event step_settle(int64_t now_us)
     const bool level = ramp::is_level(s, g_flat_roll, g_flat_pitch, cfg::kLevelTolDeg);
     if (g_level.update(level, now_us, ms_us(cfg::kLevelHoldMs))) {
         ++g_corner;
+        g_wait_t0_us = now_us;
         begin_baseline(now_us, cfg::kCornerBaselineMs);
         return Test::Event::None;
+    }
+    // Not flat a little after the pause: say so once, so a drone lying on its side is not mistaken for a hang.
+    if (!level && !g_waited_flat && el >= ms_us(cfg::kCornerSettleMs) + 500'000) {
+        g_waited_flat = true;
+        g_wait_reason = Test::Wait::Flat;
+        g_lvl_err_r   = ramp::angle_diff(s.roll,  g_flat_roll);
+        g_lvl_err_p   = ramp::angle_diff(s.pitch, g_flat_pitch);
+        ESP_LOGW(TAG, "after corner %d: not flat (roll %+.0f pitch %+.0f off), waiting", g_corner + 1, g_lvl_err_r, g_lvl_err_p);
+        return Test::Event::Waiting;
     }
     if (el >= ms_us(cfg::kCornerSettleMs) + ms_us(cfg::kCornerLevelTimeoutMs)) {
         ESP_LOGW(TAG, "not back to flat after corner %d (roll %.1f pitch %.1f, flat %.1f %.1f)",
@@ -372,6 +460,154 @@ Test::Event step_settle(int64_t now_us)
         return end_run(Test::Event::NotLevel);
     }
     return Test::Event::None;
+}
+
+// ---- Liftoff test ----
+
+// All four motors: the common duty, each divided by its own strength.
+void write_liftoff(float base_duty)
+{
+    const float cap = liftoff::cap_duty(cfg::kLiftoffCapDriveV, g_volts);
+    for (int i = 0; i < motors::kCount; i++) {
+        write(i, liftoff::command(base_duty, g_strength[i], cfg::kArmDuty, cap));
+    }
+}
+
+float drive_to_duty(float drive_v) { return drive_v / (g_volts > 1.0f ? g_volts : 1.0f); }
+
+// It is tipping (or spinning). Cut NOW: a ramp-down would keep the props pushing a drone that is going
+// over, into the ground, with the motors still driven. Then work out what the tilt says about the motors.
+Test::Event liftoff_tip(const liftoff::Look &lk, bool in_air)
+{
+    motors::cut_all();
+
+    g_trigger  = lk.tip_by;
+    g_trig_val = g_trig_lim = 0.0f;
+    g_lift.in_air   = in_air;
+    g_lift.trigger  = ramp::name(lk.tip_by);
+    g_lift.roll     = lk.droll;
+    g_lift.pitch    = lk.dpitch;
+    g_lift.rate_dps = std::hypot(lk.rate_roll, lk.rate_pitch);
+
+    const liftoff::Trim trim = {cfg::kLiftoffTrimPerDps, cfg::kLiftoffTrimMinStep, cfg::kLiftoffTrimMaxStep,
+                                cfg::kStrengthMin, cfg::kStrengthMax, cfg::kLiftoffTrimFlipFloor};
+    const liftoff::Estimate e = liftoff::estimate(g_strength, lk.droll, lk.dpitch, lk.rate_roll, lk.rate_pitch,
+                                                  cfg::kMotorRollSign, cfg::kMotorPitchSign, trim, g_trim_mem);
+    g_trim_pending = {e.valid, e.ur, e.up, e.step, e.streak};
+    g_lift.have_estimate = e.valid;
+    g_lift.rose_mask     = e.rose_mask;
+    for (int i = 0; i < 4; i++) g_lift.estimate[i] = e.valid ? e.strength[i] : g_strength[i];
+    g_est_pending = e.valid;
+
+    ESP_LOGW(TAG, "liftoff: %s (%s) at drive %.2f V, roll %+.1f pitch %+.1f, %.0f dps, cut",
+             in_air ? "tipped in the air" : "tipped at lift", g_lift.trigger, g_duty * g_volts,
+             lk.droll, lk.dpitch, g_lift.rate_dps);
+    g_progress = 5;
+    g_phase    = Phase::Idle;
+    return Test::Event::LiftoffTip;
+}
+
+// The common part of every liftoff step: the sensors the run cannot go on without.
+bool liftoff_inputs(int64_t now_us, ramp::Sample &s, Test::Event &ended)
+{
+    int64_t imu_us = 0;
+    if (!read_sample(now_us, s, imu_us)) {
+        ESP_LOGE(TAG, "IMU stale, stopping");
+        ended = end_run(Test::Event::SensorFault);
+        return false;
+    }
+    if (battery_low()) {
+        ESP_LOGW(TAG, "pack at %.2f V, stopping", g_volts);
+        ended = end_run(Test::Event::LowBattery);
+        return false;
+    }
+    return true;
+}
+
+Test::Event step_liftoff_ramp(int64_t now_us)
+{
+    ramp::Sample s;
+    Test::Event ended = Test::Event::None;
+    if (!liftoff_inputs(now_us, s, ended)) return ended;
+
+    const liftoff::Look lk = liftoff::look(g_ref, s, cfg::kLiftoffTipDeg, cfg::kLiftGyroDps, cfg::kLiftoffRiseMm,
+                                           cfg::kDetectFlow, cfg::kDetectTof);
+
+    // A tip first, so a tick that both tilts and rises is a tip, and before this tick raises the power.
+    if (g_debounce.update(lk.tip, now_us, ms_us(cfg::kLiftoffTipConfirmMs))) return liftoff_tip(lk, false);
+
+    // It is going up with no tip: hold what it is doing for a moment, a touch under, then bring it down.
+    if (g_rise_db.update(lk.rise && !lk.tip, now_us, ms_us(cfg::kLiftoffRiseConfirmMs))) {
+        g_hover_drive  = g_duty * g_volts * cfg::kLiftoffHoverBackoff;
+        g_hover_t0_us  = now_us;
+        g_lift.rise_mm = lk.rise_mm;
+        g_lift.roll    = lk.droll;
+        g_lift.pitch   = lk.dpitch;
+        g_duty         = drive_to_duty(g_hover_drive);
+        write_liftoff(g_duty);
+        g_debounce.reset();
+        g_phase = Phase::Hover;
+        ESP_LOGI(TAG, "liftoff: level rise %d mm at drive %.2f V, holding", static_cast<int>(lk.rise_mm), g_hover_drive);
+        return Test::Event::None;
+    }
+
+    const float drive = liftoff::drive_at(now_us - g_t0_us, cfg::kArmDuty * g_volts, cfg::kLiftoffStartDriveV,
+                                          ms_us(cfg::kLiftoffSpinUpMs), cfg::kLiftoffRampVoltsPerSec,
+                                          cfg::kLiftoffCapDriveV);
+    g_duty = drive_to_duty(drive);
+    write_liftoff(g_duty);
+
+    // At the cap with nothing seen (let a detection that is mid-confirmation finish first).
+    if (drive >= cfg::kLiftoffCapDriveV && !g_debounce.active() && !g_rise_db.active()) {
+        ESP_LOGW(TAG, "liftoff: cap %.2f V reached, no motion", drive);
+        return end_run(Test::Event::CapReached);
+    }
+    return Test::Event::None;
+}
+
+// Holding. The tilt limit is wider than at lift (it is flying now), but past it the motors are cut.
+Test::Event step_hover(int64_t now_us)
+{
+    ramp::Sample s;
+    Test::Event ended = Test::Event::None;
+    if (!liftoff_inputs(now_us, s, ended)) return ended;
+
+    const liftoff::Look lk = liftoff::look(g_ref, s, cfg::kLiftoffHoverTiltDeg, cfg::kLiftGyroDps, cfg::kLiftoffRiseMm,
+                                           cfg::kDetectFlow, cfg::kDetectTof);
+    if (g_debounce.update(lk.tip, now_us, ms_us(cfg::kLiftoffTipConfirmMs))) return liftoff_tip(lk, true);
+
+    g_lift.rise_mm = lk.rise_mm;
+    g_lift.roll    = lk.droll;
+    g_lift.pitch   = lk.dpitch;
+
+    g_duty = drive_to_duty(g_hover_drive);   // the drive stays put as the pack sags
+    write_liftoff(g_duty);
+
+    if (lk.rise_mm >= cfg::kLiftoffMaxRiseMm || now_us - g_hover_t0_us >= ms_us(cfg::kLiftoffHoverMs)) {
+        // Ramped, not cut: it is a few centimetres up, so either lands it, and a ramp does not slam a
+        // loaded motor off. The tilt check stays on until the motors are down.
+        motors::disarm_all(static_cast<int>(cfg::kLiftoffDescendMs));
+        g_t0_us = now_us;
+        g_debounce.reset();
+        g_phase = Phase::Descend;
+    }
+    return Test::Event::None;
+}
+
+Test::Event step_descend(int64_t now_us)
+{
+    ramp::Sample s;
+    int64_t imu_us = 0;
+    if (read_sample(now_us, s, imu_us)) {   // a missing sample now is not worth cutting for: it is going down anyway
+        const liftoff::Look lk = liftoff::look(g_ref, s, cfg::kLiftoffHoverTiltDeg, cfg::kLiftGyroDps, cfg::kLiftoffRiseMm,
+                                               cfg::kDetectFlow, cfg::kDetectTof);
+        if (g_debounce.update(lk.tip, now_us, ms_us(cfg::kLiftoffTipConfirmMs))) return liftoff_tip(lk, true);
+    }
+    if (now_us - g_t0_us < ms_us(cfg::kLiftoffDescendMs) + 100'000) return Test::Event::None;   // the fade, plus a margin
+    g_trim_mem = {};   // it got off the ground level: whatever was being tuned is done
+    g_progress = 5;
+    g_phase    = Phase::Idle;
+    return Test::Event::LiftoffLevel;
 }
 
 }  // namespace
@@ -404,11 +640,29 @@ Test::Start Test::start(Kind kind, int64_t now_us)
             return Start::LowBattery;
         }
 
+        if (kind == Kind::Liftoff) {
+            // Copy the live strengths now: changing them mid-run must not change a run in progress.
+            // Anything out of range (or NaN) counts as average.
+            g_lift = Test::LiftoffReport{};
+            for (int i = 0; i < 4; i++) {
+                const float v = cfg::gMotorStrength[i].load();
+                g_strength[i]      = (v >= cfg::kStrengthMin && v <= cfg::kStrengthMax) ? v : 1.0f;
+                g_lift.strength[i] = g_strength[i];
+            }
+            g_est_pending = false;   // a new run replaces any proposal that was never answered
+            g_rise_db.reset();
+            // The damping memory only means something if the strengths are still what the last accepted
+            // proposal set. Any other change (set by hand, reset) starts the halving over.
+            bool same = g_have_applied;
+            for (int i = 0; i < 4 && same; i++) same = std::fabs(g_strength[i] - g_last_applied[i]) < 5e-4f;
+            if (!same) g_trim_mem = {};
+        }
+
         motors::prearm_all();   // outputs at 0%: the baseline is taken while the motors are quiet
         g_first_baseline = true;
         g_flat_valid     = false;
         g_corner         = 0;
-        for (int i = 0; i < 4; i++) { g_c_drive[i] = 0.0f; g_c_lifted[i] = false; g_c_tipped[i] = false; g_w[i] = 0.0f; }
+        for (int i = 0; i < 4; i++) { g_c_drive[i] = 0.0f; g_c_lifted[i] = false; g_c_tipped[i] = false; g_w[i] = 0.0f; g_c_trig[i] = ramp::Trigger::None; }
         g_ref = {};
         begin_baseline(now_us, cfg::kRampBaselineMs);
         return Start::Started;
@@ -442,6 +696,9 @@ Test::Event Test::step(int64_t now_us)
     case Phase::Ramp:       return step_ramp(now_us);
     case Phase::CornerRamp: return step_corner_ramp(now_us);
     case Phase::Settle:     return step_settle(now_us);
+    case Phase::LiftRamp:   return step_liftoff_ramp(now_us);
+    case Phase::Hover:      return step_hover(now_us);
+    case Phase::Descend:    return step_descend(now_us);
     }
     return Event::None;
 }
@@ -453,8 +710,18 @@ float Test::duty()               { return g_duty; }
 float Test::pack_volts()         { return g_volts; }
 float Test::drive_volts()        { return g_duty * g_volts; }
 const char *Test::trigger()      { return ramp::name(g_trigger); }
+float Test::trigger_value()      { return g_trig_val; }
+float Test::trigger_limit()      { return g_trig_lim; }
+const char *Test::corner_trigger_name(int c)
+{
+    if (c < 0 || c > 3 || g_c_trig[c] == ramp::Trigger::None) return "-";
+    return ramp::name(g_c_trig[c]);
+}
 int Test::corner()               { return g_corner; }
 bool Test::corner_lifted()       { return g_c_lifted[g_corner]; }
+Test::Wait Test::wait_reason()   { return g_wait_reason; }
+float Test::level_error_roll()   { return g_lvl_err_r; }
+float Test::level_error_pitch()  { return g_lvl_err_p; }
 bool Test::corner_bias_tipped()  { return g_c_tipped[g_corner]; }
 bool Test::ratios(float mult[4]) { return ramp::corner_ratios(g_c_drive, g_c_lifted, mult); }
 int Test::lifted_count()         { return ramp::lifted_count(g_c_lifted); }
@@ -475,6 +742,7 @@ const char *Test::name()
     case Kind::Ramp:       return "ramp";
     case Kind::Corner:     return "corner";
     case Kind::BiasCorner: return "bias";
+    case Kind::Liftoff:    return "liftoff";
     case Kind::Spin:       break;
     }
     return "test";
@@ -486,4 +754,27 @@ bool Test::flat(float &roll_deg, float &pitch_deg)
     roll_deg  = g_flat_roll;
     pitch_deg = g_flat_pitch;
     return true;
+}
+
+const Test::LiftoffReport &Test::liftoff() { return g_lift; }
+bool Test::estimate_pending() { return g_est_pending; }
+
+bool Test::apply_estimate()
+{
+    if (!g_est_pending) return false;
+    for (int i = 0; i < 4; i++) {
+        cfg::gMotorStrength[i].store(g_lift.estimate[i]);
+        g_last_applied[i] = g_lift.estimate[i];
+    }
+    g_have_applied = true;
+    g_trim_mem     = g_trim_pending;
+    g_est_pending  = false;
+    return true;
+}
+
+bool Test::discard_estimate()
+{
+    const bool had = g_est_pending;
+    g_est_pending = false;
+    return had;
 }

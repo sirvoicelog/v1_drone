@@ -35,7 +35,12 @@ enum class Cmd : uint8_t {
 
 constexpr size_t kNumCmds = 9;   // array size for per-Cmd tables (Cmd values 1..8)
 static_assert(static_cast<size_t>(Cmd::Test) < kNumCmds, "kNumCmds too small for Cmd");
-enum class TestType : uint8_t { Test = 1, Ramp = 2, Corner = 3, BiasCorner = 4 };   // Test: 1 s spin. Ramp: all motors up until motion. Corner: one motor at a time. BiasCorner: the same with the other three held near lift
+enum class TestType : uint8_t {
+    Test = 1, Ramp = 2, Corner = 3, BiasCorner = 4,   // Test: 1 s spin. Ramp: all motors up until motion. Corner: one motor at a time. BiasCorner: the same with the other three held near lift
+    Liftoff = 5,   // all motors up, scaled by the live motor strengths, until it moves; tipping cuts, a level lift hovers briefly
+    Accept  = 6,   // answer "y" to the liftoff test's "apply est?": store the proposed motor strengths
+    Decline = 7,   // answer "n": forget the proposal
+};
 enum class HeartbeatType : uint8_t { Request = 1, Send = 2 };
 enum class MotionType : uint8_t {
     Prearm = 1, Arm = 2, Disarm = 3, Cut = 4, Launch = 5, Land = 6, Hover = 7,
@@ -45,6 +50,12 @@ enum class SensorType   : uint8_t { Imu = 1, Flow = 2, Tof = 3, Uwb = 4, Voltage
 enum class SensorAction : uint8_t { RequestData = 1, Restart = 2 };
 enum class LogType      : uint8_t { Info = 1, Warning = 2, Error = 3 };
 enum class ConfigType   : uint8_t { SetParam = 1, GetParam = 2, Reset = 3 };
+
+// Run-time tunable values, the `key` of SetParam / GetParam. Each one lives in cfg:: as a non-constexpr
+// value (see config.hpp, "Live-tunable values").
+enum class Param : uint8_t {
+    MotorStrength1 = 1, MotorStrength2 = 2, MotorStrength3 = 3, MotorStrength4 = 4,   // relative thrust of motor m1..m4, 1.0 = average
+};
 
 // One setpoint per packet, all axes together, so a lost packet is replaced whole.
 enum class MotionRawType : uint8_t {
@@ -67,6 +78,7 @@ struct __attribute__((packed)) Float4    { float f[4]; };
 struct __attribute__((packed)) Quat5     { float q[4]; float thrust; };
 struct __attribute__((packed)) SensorSel { uint8_t sensor; };
 struct __attribute__((packed)) ParamKey  { uint8_t key; };
+struct __attribute__((packed)) SetParamBody { uint8_t key; float value; };   // key is a Param
 
 // Drone -> controller bodies (t_ms = drone uptime)
 struct __attribute__((packed)) LogBody    { uint8_t len; char text[24]; };
@@ -77,6 +89,7 @@ struct __attribute__((packed)) ScalarBody { uint32_t t_ms; float value; };      
 
 static_assert(sizeof(Float4)     == 16,  "Float4 layout");
 static_assert(sizeof(Quat5)      == 20,  "Quat5 layout");
+static_assert(sizeof(SetParamBody) == 5, "SetParamBody layout");
 static_assert(sizeof(LogBody)    == 25,  "LogBody layout");
 static_assert(sizeof(ImuBody)    == 40,  "ImuBody layout");
 static_assert(sizeof(FlowBody)   == 18,  "FlowBody layout");
@@ -163,7 +176,12 @@ constexpr int body_size(Cmd c, uint8_t sub)
         return -1;
 
     case Cmd::Config:
-        return sub == static_cast<uint8_t>(ConfigType::GetParam) ? (int)sizeof(ParamKey) : -1;
+        switch (static_cast<ConfigType>(sub)) {
+        case ConfigType::SetParam: return sizeof(SetParamBody);
+        case ConfigType::GetParam: return sizeof(ParamKey);
+        case ConfigType::Reset:    return 0;   // every tunable back to its default
+        }
+        return -1;
 
     case Cmd::Log:
         switch (static_cast<LogType>(sub)) {
@@ -184,6 +202,9 @@ constexpr int body_size(Cmd c, uint8_t sub)
         case TestType::Ramp: return 0;
         case TestType::Corner: return 0;
         case TestType::BiasCorner: return 0;
+        case TestType::Liftoff: return 0;
+        case TestType::Accept: return 0;
+        case TestType::Decline: return 0;
         }
         return -1;
     }

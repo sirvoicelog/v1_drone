@@ -1,7 +1,10 @@
 #include "control.hpp"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -14,6 +17,7 @@
 #include "failsafe.hpp"
 #include "motors.hpp"
 #include "protocol.hpp"
+#include "ramp_core.hpp"
 #include "report_core.hpp"
 #include "telem.hpp"
 
@@ -76,7 +80,7 @@ void abort_test(const char *why)
 void start_test(Test::Kind kind, const cmd::Mac &from, bool link_alive, int64_t now)
 {
     const char *name = kind == Test::Kind::Ramp ? "ramp" : kind == Test::Kind::Corner ? "corner"
-                     : kind == Test::Kind::BiasCorner ? "bias" : "test";
+                     : kind == Test::Kind::BiasCorner ? "bias" : kind == Test::Kind::Liftoff ? "liftoff" : "test";
     if (!link_alive) {
         ESP_LOGW("cmd", "%s refused: no heartbeat", name);
         tell(from, cmd::LogType::Warning, "%s refused: no link", name);
@@ -106,6 +110,51 @@ void start_test(Test::Kind kind, const cmd::Mac &from, bool link_alive, int64_t 
     }
 }
 
+// The four motor strengths, two per packet (24 characters is all a log line holds).
+void tell_strengths(const cmd::Mac &to)
+{
+    const float s0 = cfg::gMotorStrength[0].load(), s1 = cfg::gMotorStrength[1].load();
+    const float s2 = cfg::gMotorStrength[2].load(), s3 = cfg::gMotorStrength[3].load();
+    ESP_LOGI("cmd", "strengths %.3f %.3f %.3f %.3f", s0, s1, s2, s3);
+    tell(to, cmd::LogType::Info, "m1 %.3f m2 %.3f", s0, s1);
+    tell(to, cmd::LogType::Info, "m3 %.3f m4 %.3f", s2, s3);
+}
+
+// Cmd::Config / SetParam: one live-tunable value. Out-of-range and unknown keys are refused, not clamped:
+// a typo should not silently become a different number.
+void set_param(const cmd::Mac &from, const cmd::SetParamBody &p)
+{
+    const unsigned key = p.key;
+    if (key >= static_cast<unsigned>(cmd::Param::MotorStrength1) && key <= static_cast<unsigned>(cmd::Param::MotorStrength4)) {
+        const int i = static_cast<int>(key) - static_cast<int>(cmd::Param::MotorStrength1);
+        if (!std::isfinite(p.value) || p.value < cfg::kStrengthMin || p.value > cfg::kStrengthMax) {
+            tell(from, cmd::LogType::Warning, "m%d str: %.2f..%.2f only", i + 1, cfg::kStrengthMin, cfg::kStrengthMax);
+            return;
+        }
+        cfg::gMotorStrength[i].store(p.value);
+        ESP_LOGI("cmd", "motor %d strength = %.3f", i + 1, p.value);
+        tell(from, cmd::LogType::Info, "m%d strength %.3f", i + 1, p.value);
+        return;
+    }
+    tell(from, cmd::LogType::Warning, "unknown param %u", key);
+}
+
+void reset_params()
+{
+    for (auto &s : cfg::gMotorStrength) s.store(1.0f);
+}
+
+// "rose: m1 m4" for the corners whose bit is set.
+void tell_rose(const cmd::Mac &to, uint8_t mask)
+{
+    char buf[25] = "rose first:";
+    size_t n = std::strlen(buf);
+    for (int i = 0; i < 4; i++) {
+        if (mask & (1u << i)) n += static_cast<size_t>(std::snprintf(buf + n, sizeof(buf) - n, " m%d", i + 1));
+    }
+    tell(to, cmd::LogType::Info, "%s", buf);
+}
+
 // What a macro reports when it ends on its own. The ramp is the interesting one: the duty at
 // which the drone first moved.
 void report_test_event(Test::Event e)
@@ -125,6 +174,7 @@ void report_test_event(Test::Event e)
                  Test::duty() * 100.0f, Test::pack_volts(), Test::drive_volts());
         tell(g_test_requester, cmd::LogType::Info, "lift at %.1f%% by %s", Test::duty() * 100.0f, Test::trigger());
         tell(g_test_requester, cmd::LogType::Info, "%.2f V -> %.2f V drive", Test::pack_volts(), Test::drive_volts());
+        tell(g_test_requester, cmd::LogType::Info, "%s %.1f (lim %.1f)", Test::trigger(), Test::trigger_value(), Test::trigger_limit());
         break;
     case Test::Event::CapReached:
         ESP_LOGW(TAG, "ramp: no motion up to %.0f%%, pack %.2f V", Test::duty() * 100.0f, Test::pack_volts());
@@ -143,20 +193,34 @@ void report_test_event(Test::Event e)
         ESP_LOGW(TAG, "corner: drone did not settle back to flat");
         tell(g_test_requester, cmd::LogType::Warning, "%s: not level, %d/4", Test::name(), Test::lifted_count());
         break;
-    case Test::Event::CornerResult:
+    case Test::Event::CornerResult: {
         // m1..m4 are motor indices 0..3 (kMotorPins order), not a claim about where they sit on the frame
+        const int m = Test::corner() + 1;
+        const char *by = Test::corner_trigger_name(Test::corner());
         if (Test::corner_bias_tipped()) {
-            // the three held motors alone moved the drone, before this corner's motor even started
-            ESP_LOGW(TAG, "corner m%d: bias alone tipped it at duty %.1f%%, drive %.2f V", Test::corner() + 1,
+            // the three held motors alone set a detector off, before this corner's motor even started
+            ESP_LOGW(TAG, "corner m%d: %s tripped with only the bias, duty %.1f%%, drive %.2f V", m, by,
                      Test::duty() * 100.0f, Test::drive_volts());
-            tell(g_test_requester, cmd::LogType::Warning, "m%d bias tipped %.1fV", Test::corner() + 1, Test::drive_volts());
+            tell(g_test_requester, cmd::LogType::Warning, "m%d bias tip %.1fV %s", m, Test::drive_volts(), by);
         } else if (Test::corner_lifted()) {
-            ESP_LOGI(TAG, "corner m%d lifted at %.1f%%, drive %.2f V", Test::corner() + 1, Test::duty() * 100.0f, Test::drive_volts());
-            tell(g_test_requester, cmd::LogType::Info, "m%d lift %.1f%% (%.2fV)", Test::corner() + 1,
-                 Test::duty() * 100.0f, Test::drive_volts());
+            ESP_LOGI(TAG, "corner m%d lifted at %.1f%%, drive %.2f V (%s)", m, Test::duty() * 100.0f, Test::drive_volts(), by);
+            tell(g_test_requester, cmd::LogType::Info, "m%d lift %.1f%% (%.2fV)", m, Test::duty() * 100.0f, Test::drive_volts());
         } else {
-            ESP_LOGW(TAG, "corner m%d: no lift by %.0f%%", Test::corner() + 1, Test::duty() * 100.0f);
-            tell(g_test_requester, cmd::LogType::Warning, "m%d no lift by %.0f%%", Test::corner() + 1, Test::duty() * 100.0f);
+            ESP_LOGW(TAG, "corner m%d: no lift by %.0f%%", m, Test::duty() * 100.0f);
+            tell(g_test_requester, cmd::LogType::Warning, "m%d no lift by %.0f%%", m, Test::duty() * 100.0f);
+        }
+        if (Test::corner_trigger_name(Test::corner())[0] != '-') {   // how far past its limit the detector was
+            tell(g_test_requester, cmd::LogType::Info, "m%d %s %.1f (lim %.1f)", m, by, Test::trigger_value(), Test::trigger_limit());
+        }
+        break;
+    }
+    case Test::Event::Waiting:
+        if (Test::wait_reason() == Test::Wait::Flat) {
+            ESP_LOGW(TAG, "%s: waiting for the drone to be flat again", Test::name());
+            tell(g_test_requester, cmd::LogType::Info, "waiting: r%+.0f p%+.0f off", Test::level_error_roll(), Test::level_error_pitch());
+        } else {
+            ESP_LOGW(TAG, "%s: waiting for the drone to be left alone", Test::name());
+            tell(g_test_requester, cmd::LogType::Info, "waiting: not still");
         }
         break;
     case Test::Event::CornerSummary: {
@@ -167,14 +231,55 @@ void report_test_event(Test::Event e)
         } else {
             tell(g_test_requester, cmd::LogType::Warning, "%s: %d/4 lifted", Test::name(), Test::lifted_count());
         }
-        if (Test::bias_tipped_count() > 0) {   // say where to set the bias instead: a little under where it tipped
-            tell(g_test_requester, cmd::LogType::Info, "try bias <= %.1f V", Test::min_bias_tipped_drive() * 0.9f);
+        // which detector ended each corner: if it is the same noisy one every time, switch it off in config.hpp
+        tell(g_test_requester, cmd::LogType::Info, "by: %s %s %s %s", Test::corner_trigger_name(0),
+             Test::corner_trigger_name(1), Test::corner_trigger_name(2), Test::corner_trigger_name(3));
+        if (Test::bias_tipped_count() > 0) {
+            const ramp::BiasAdvice adv = ramp::advise_bias(Test::min_bias_tipped_drive(), cfg::kBiasDriveVolts,
+                                                           cfg::kBiasSaneFrac, 0.9f);
+            if (adv.kind == ramp::BiasAdvice::Kind::LowerBias) {
+                tell(g_test_requester, cmd::LogType::Info, "try bias <= %.1f V", adv.volts);
+            } else {   // tipped far below the bias level: not physical, so the sensors, not the bias
+                tell(g_test_requester, cmd::LogType::Warning, "tips far below bias");
+            }
         }
         break;
     }
     case Test::Event::ArmFailed:
-        tell(g_test_requester, cmd::LogType::Error, "ramp: arm failed");
+        tell(g_test_requester, cmd::LogType::Error, "%s: arm failed", Test::name());
         break;
+    case Test::Event::PreflightTilt:
+        ESP_LOGW(TAG, "liftoff: not level at the start");
+        tell(g_test_requester, cmd::LogType::Warning, "not level r%+.1f p%+.1f", Test::liftoff().roll, Test::liftoff().pitch);
+        break;
+    case Test::Event::NoRangeSensor:
+        tell(g_test_requester, cmd::LogType::Warning, "%s: no range sensor", Test::name());
+        break;
+    case Test::Event::LiftoffLevel: {
+        const Test::LiftoffReport &L = Test::liftoff();
+        ESP_LOGI(TAG, "liftoff: level, up %d mm, tilt r%+.1f p%+.1f at the end of the hold", static_cast<int>(L.rise_mm), L.roll, L.pitch);
+        tell(g_test_requester, cmd::LogType::Info, "level lift %d mm", static_cast<int>(L.rise_mm));
+        tell(g_test_requester, cmd::LogType::Info, "held r%+.1f p%+.1f", L.roll, L.pitch);
+        tell(g_test_requester, cmd::LogType::Info, "balanced: no change");
+        break;
+    }
+    case Test::Event::LiftoffTip: {
+        const Test::LiftoffReport &L = Test::liftoff();
+        tell(g_test_requester, cmd::LogType::Warning, "%s %.2fV %s, cut", L.in_air ? "air tip" : "lift tip", Test::drive_volts(), L.trigger);
+        tell(g_test_requester, cmd::LogType::Info, "r%+.1f p%+.1f %.0fdps", L.roll, L.pitch, L.rate_dps);
+        if (L.have_estimate) {
+            tell_rose(g_test_requester, L.rose_mask);
+            ESP_LOGI(TAG, "liftoff: proposed strengths %.3f %.3f %.3f %.3f (using %.3f %.3f %.3f %.3f)",
+                     L.estimate[0], L.estimate[1], L.estimate[2], L.estimate[3],
+                     L.strength[0], L.strength[1], L.strength[2], L.strength[3]);
+            tell(g_test_requester, cmd::LogType::Info, "est m1 %.3f m2 %.3f", L.estimate[0], L.estimate[1]);
+            tell(g_test_requester, cmd::LogType::Info, "est m3 %.3f m4 %.3f", L.estimate[2], L.estimate[3]);
+            tell(g_test_requester, cmd::LogType::Info, "apply est? y/n");
+        } else {
+            tell(g_test_requester, cmd::LogType::Info, "no estimate");
+        }
+        break;
+    }
     }
 }
 
@@ -272,9 +377,24 @@ void command_task(void *)
             break;
 
         case cmd::Cmd::MotionRaw:   // no mixer/PID behind these yet
-        case cmd::Cmd::Config:
             tell(m.src, cmd::LogType::Warning, "unsupported cmd %u/%u",
                  static_cast<unsigned>(m.h.cmd), static_cast<unsigned>(m.h.sub));
+            break;
+
+        case cmd::Cmd::Config:
+            switch (static_cast<cmd::ConfigType>(m.h.sub)) {
+            case cmd::ConfigType::SetParam:
+                set_param(m.src, m.get<cmd::SetParamBody>());
+                break;
+            case cmd::ConfigType::GetParam:   // any key: all of them are the same four numbers
+                tell_strengths(m.src);
+                break;
+            case cmd::ConfigType::Reset:
+                reset_params();
+                ESP_LOGI(TAG, "tunables reset");
+                tell_strengths(m.src);
+                break;
+            }
             break;
 
         case cmd::Cmd::Heartbeat:
@@ -315,6 +435,19 @@ void command_task(void *)
             case cmd::TestType::Ramp: start_test(Test::Kind::Ramp, m.src, link.alive(now), now); break;
             case cmd::TestType::Corner: start_test(Test::Kind::Corner, m.src, link.alive(now), now); break;
             case cmd::TestType::BiasCorner: start_test(Test::Kind::BiasCorner, m.src, link.alive(now), now); break;
+            case cmd::TestType::Liftoff: start_test(Test::Kind::Liftoff, m.src, link.alive(now), now); break;
+            case cmd::TestType::Accept:   // "y" to the liftoff test's proposal
+                if (Test::apply_estimate()) {
+                    ESP_LOGI(TAG, "liftoff estimate applied");
+                    tell(m.src, cmd::LogType::Info, "strengths set");
+                    tell_strengths(m.src);
+                } else {
+                    tell(m.src, cmd::LogType::Warning, "no estimate pending");
+                }
+                break;
+            case cmd::TestType::Decline:  // "n"
+                tell(m.src, cmd::LogType::Info, Test::discard_estimate() ? "estimate dropped" : "no estimate pending");
+                break;
             }
             break;
         }
